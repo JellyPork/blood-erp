@@ -1,0 +1,86 @@
+namespace erp
+
+/// The tables of this package. Give them a version in the list of migrations of your program. After
+/// them, a module can write `SELECT erp_track('its_table')` in its own, to have its changes in the
+/// history.
+pub const SCHEMA: str = r#"
+CREATE TABLE erp_companies (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (name <> '')
+);
+
+CREATE TABLE erp_users (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    login TEXT NOT NULL UNIQUE CHECK (login <> ''),
+    name TEXT NOT NULL,
+    active BOOLEAN NOT NULL DEFAULT true
+);
+
+CREATE TABLE erp_roles (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE CHECK (name <> '')
+);
+
+CREATE TABLE erp_role_permissions (
+    role BIGINT NOT NULL REFERENCES erp_roles,
+    permission TEXT NOT NULL CHECK (permission <> ''),
+    PRIMARY KEY (role, permission)
+);
+
+-- Without a company, the role counts in all of them.
+CREATE TABLE erp_user_roles (
+    user_id BIGINT NOT NULL REFERENCES erp_users,
+    role BIGINT NOT NULL REFERENCES erp_roles,
+    company BIGINT REFERENCES erp_companies,
+    UNIQUE NULLS NOT DISTINCT (user_id, role, company)
+);
+
+-- Without a user, the change came from outside the program. `db_user` is who was connected.
+CREATE TABLE erp_history (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+    user_id BIGINT REFERENCES erp_users,
+    company BIGINT REFERENCES erp_companies,
+    db_user TEXT NOT NULL DEFAULT session_user,
+    relation TEXT NOT NULL,
+    action TEXT NOT NULL,
+    before JSONB,
+    after JSONB
+);
+
+CREATE INDEX erp_history_relation ON erp_history (relation, id);
+
+CREATE FUNCTION erp_record_change() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    IF TG_OP = 'UPDATE' AND OLD IS NOT DISTINCT FROM NEW THEN RETURN NULL; END IF;
+    INSERT INTO erp_history (user_id, company, relation, action, before, after) VALUES (
+        nullif(current_setting('erp.user', true), '')::BIGINT,
+        nullif(current_setting('erp.company', true), '')::BIGINT,
+        TG_TABLE_NAME, lower(TG_OP),
+        CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD) END,
+        CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW) END);
+    RETURN NULL;
+END
+$body$;
+
+CREATE FUNCTION erp_track(tracked REGCLASS) RETURNS void LANGUAGE plpgsql AS $body$
+BEGIN
+    EXECUTE format('CREATE TRIGGER erp_record_change AFTER INSERT OR UPDATE OR DELETE ON %s FOR EACH ROW EXECUTE FUNCTION erp_record_change()', tracked);
+END
+$body$;
+
+CREATE FUNCTION erp_keep_history() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    RAISE EXCEPTION 'the history never changes' USING ERRCODE = 'check_violation';
+END
+$body$;
+
+CREATE TRIGGER erp_history_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON erp_history
+    FOR EACH STATEMENT EXECUTE FUNCTION erp_keep_history();
+
+SELECT erp_track('erp_companies');
+SELECT erp_track('erp_users');
+SELECT erp_track('erp_roles');
+SELECT erp_track('erp_role_permissions');
+SELECT erp_track('erp_user_roles');
+"#

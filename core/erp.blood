@@ -1,0 +1,205 @@
+/// Who may do what in each company, and who did it. Signing people in is somebody else's job: this
+/// package starts from a login that was already checked.
+namespace erp
+
+pub enum Error {
+    /// The user doesn't have this permission, or isn't active any more.
+    Denied { permission: str },
+    NoCompany { name: str },
+    NoUser { login: str },
+    NoRole { name: str },
+    /// `name` is taken, or the user already has that role.
+    Exists { name: str },
+    /// Nobody could manage users after this change.
+    LastAdmin,
+    /// [[setup]] ran before.
+    AlreadySetUp,
+    Database { cause: sql.Error },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Denied { permission } => s.push("you need the permission '$permission'")
+            .NoCompany { name } => s.push("there is no company '$name'")
+            .NoUser { login } => s.push("there is no user '$login'")
+            .NoRole { name } => s.push("there is no role '$name'")
+            .Exists { name } => s.push("'$name' already exists")
+            .LastAdmin => s.push("somebody has to stay as administrator")
+            .AlreadySetUp => s.push("there are users already")
+            .Database { cause } => s.push("the database failed: $cause")
+        }
+    }
+}
+
+/// What lets a user manage companies, users and roles. It only counts in a role that was granted for
+/// all companies. Whoever has it can give themselves any other permission.
+pub const ADMIN: str = "erp.admin"
+
+/// What lets a user read the history.
+pub const HISTORY: str = "erp.history"
+
+/// A user at work in one company. Holding one proves nothing by itself: every action looks the
+/// permission up again, so a user who is turned off is out at once.
+@derive(Copy)
+pub struct Session {
+    priv user: i64,
+    priv company: i64,
+}
+
+pub fn Session.user(s: Session) -> i64 { s.user }
+
+pub fn Session.company(s: Session) -> i64 { s.company }
+
+/// Creates the first company and its administrator, in a database without users.
+pub fn setup(company: str, login: str, name: str) -> Session needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> Session {
+        provide { sql.InTx(tx) } {
+            one_at_a_time()?
+            if saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_users)".scalar<bool>())? { fail Error.AlreadySetUp }
+            let c = saved(try sql"INSERT INTO erp_companies (name) VALUES ($company) RETURNING id".scalar<i64>())?
+            let u = saved(try sql"INSERT INTO erp_users (login, name) VALUES ($login, $name) RETURNING id".scalar<i64>())?
+            let r = saved(try sql"INSERT INTO erp_roles (name) VALUES ('Administrator') RETURNING id".scalar<i64>())?
+            let _ = saved(try sql"INSERT INTO erp_role_permissions (role, permission) VALUES ($r, '*')".exec())?
+            let _ = saved(try sql"INSERT INTO erp_user_roles (user_id, role) VALUES ($u, $r)".exec())?
+            Session { user: u, company: c }
+        }
+    })?
+}
+
+/// Starts a session for `login`, who has to have some role in that company. Check who they are first,
+/// with a password or whatever your program uses: this function asks for no proof.
+pub fn enter(login: str, company: str) -> Session needs { sql.Db } fails { Error } {
+    let c = company_id(company)?
+    let user = saved(try sql"SELECT u.id FROM erp_users u WHERE u.login = $login AND u.active AND EXISTS (SELECT 1 FROM erp_user_roles g WHERE g.user_id = u.id AND (g.company = $c OR g.company IS NULL))".scalar_opt<i64>())?
+    let .Some(user) = user else { fail Error.NoUser { login: login.clone() } }
+    Session { user, company: c }
+}
+
+/// Whether the user may do it now, for example to hide a button. `everywhere` asks for a role in all
+/// companies. The permission `*` includes every other.
+pub fn Session.can(s: Session, permission: str, everywhere: bool = false) -> bool needs { sql.Db } fails { Error } {
+    saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_users u JOIN erp_user_roles g ON g.user_id = u.id JOIN erp_role_permissions p ON p.role = g.role WHERE u.id = ${s.user} AND u.active AND (g.company IS NULL OR (g.company = ${s.company} AND NOT $everywhere)) AND p.permission IN ('*', $permission))".scalar<bool>())?
+}
+
+/// Runs `body` in a transaction if the user has the permission, and signs its changes in the history.
+/// The transaction commits only if `body` works. A block uses the services of where it was written, so
+/// `body` has to start with `provide { sql.InTx(tx) }`. One call can go inside another.
+@inline
+pub fn Session.act<T>(s: Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = begin_as(s, permission, false)?
+    let committed = false
+    defer { if !committed { undo(tx.id) } }
+    let out = body(tx.id)?
+    commit_as(tx)?
+    committed = true
+    out
+}
+
+/// A transaction signed by a user, and who signed the one around it.
+pub struct Signed {
+    priv id: u64,
+    priv user: str,
+    priv company: str,
+}
+
+pub fn Signed.id(tx: Signed) -> u64 { tx.id }
+
+@derive(sql.Row)
+struct Signature {
+    user: str,
+    company: str,
+}
+
+/// The three steps of [[Session.act]], for a module that has errors of its own. After this one, call
+/// [[commit_as]] or [[undo]].
+pub fn begin_as(s: Session, permission: str, everywhere: bool) -> Signed needs { sql.Db } fails { Error } {
+    let id = saved(try sql.Db.begin(.Immediate))?
+    let ok = false
+    defer { if !ok { undo(id) } }
+    let before = provide { sql.InTx(id) } {
+        if !s.can(permission, everywhere)? { fail Error.Denied { permission: permission.clone() } }
+        let before = saved(try sql"SELECT coalesce(current_setting('erp.user', true), '') AS user, coalesce(current_setting('erp.company', true), '') AS company".query_one<Signature>())?
+        sign("${s.user}", "${s.company}")?
+        before
+    }
+    ok = true
+    Signed { id, user: before.user.clone(), company: before.company.clone() }
+}
+
+pub fn commit_as(tx: Signed) needs { sql.Db } fails { Error } {
+    provide { sql.InTx(tx.id) } { sign(tx.user, tx.company)? }
+    saved(try sql.Db.commit(tx.id))?
+}
+
+pub fn undo(tx: u64) needs { sql.Db } { sql.Db.rollback(tx) ?? () }
+
+fn sign(user: str, company: str) needs { sql.Db } fails { Error } {
+    let _ = saved(try sql"SELECT set_config('erp.user', $user, true), set_config('erp.company', $company, true)".exec())?
+}
+
+@inline
+fn transact<T>(body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = saved(try sql.Db.begin(.Immediate))?
+    let committed = false
+    defer { if !committed { undo(tx) } }
+    let out = body(tx)?
+    saved(try sql.Db.commit(tx))?
+    committed = true
+    out
+}
+
+/// Runs a change to users or roles, one at a time, and refuses it if no administrator is left.
+@inline
+fn manage(s: Session, body: |u64| -> () from { body } fails E) needs { sql.Db } fails { Error, E } {
+    let tx = begin_as(s, ADMIN, true)?
+    let committed = false
+    defer { if !committed { undo(tx.id) } }
+    provide { sql.InTx(tx.id) } { one_at_a_time()? }
+    body(tx.id)?
+    provide { sql.InTx(tx.id) } { need_admin()? }
+    commit_as(tx)?
+    committed = true
+}
+
+fn one_at_a_time() needs { sql.Db } fails { Error } {
+    let _ = saved(try sql"LOCK TABLE erp_user_roles IN SHARE ROW EXCLUSIVE MODE".exec())?
+}
+
+fn need_admin() needs { sql.Db } fails { Error } {
+    let left = saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_users u JOIN erp_user_roles g ON g.user_id = u.id JOIN erp_role_permissions p ON p.role = g.role WHERE u.active AND g.company IS NULL AND p.permission IN ('*', $ADMIN))".scalar<bool>())?
+    if !left { fail Error.LastAdmin }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Database { cause }
+    }
+}
+
+/// Like [[saved]], for a row whose `name` has to be new.
+fn unique<T>(move r: Result<T, sql.Error>, name: str) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => {
+            if cause is .UniqueViolation { fail Error.Exists { name: name.clone() } }
+            fail Error.Database { cause }
+        }
+    }
+}
+
+fn company_id(name: str) -> i64 needs { sql.Db } fails { Error } {
+    let .Some(id) = saved(try sql"SELECT id FROM erp_companies WHERE name = $name".scalar_opt<i64>())? else { fail Error.NoCompany { name: name.clone() } }
+    id
+}
+
+fn user_id(login: str) -> i64 needs { sql.Db } fails { Error } {
+    let .Some(id) = saved(try sql"SELECT id FROM erp_users WHERE login = $login".scalar_opt<i64>())? else { fail Error.NoUser { login: login.clone() } }
+    id
+}
+
+fn role_id(name: str) -> i64 needs { sql.Db } fails { Error } {
+    let .Some(id) = saved(try sql"SELECT id FROM erp_roles WHERE name = $name".scalar_opt<i64>())? else { fail Error.NoRole { name: name.clone() } }
+    id
+}

@@ -1,0 +1,95 @@
+namespace erp
+
+pub fn Session.add_company(s: Session, name: str) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { let _ = unique(try sql"INSERT INTO erp_companies (name) VALUES ($name)".exec(), name)? }
+    })?
+}
+
+/// Adds a user, who can't do anything until [[Session.grant]] gives them a role.
+pub fn Session.add_user(s: Session, login: str, name: str) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { let _ = unique(try sql"INSERT INTO erp_users (login, name) VALUES ($login, $name)".exec(), login)? }
+    })?
+}
+
+/// Lets a user in or out. There is no way to delete one, because the history names them.
+pub fn Session.set_active(s: Session, login: str, active: bool) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let user = user_id(login)?
+            let _ = saved(try sql"UPDATE erp_users SET active = $active WHERE id = $user".exec())?
+        }
+    })?
+}
+
+/// Makes `permissions` the whole list of what a role allows, and creates the role if it is new.
+pub fn Session.set_role(s: Session, name: str, permissions: Vec<str>) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"INSERT INTO erp_roles (name) VALUES ($name) ON CONFLICT (name) DO NOTHING".exec())?
+            let role = role_id(name)?
+            for old in saved(try sql"SELECT permission FROM erp_role_permissions WHERE role = $role".query_as<PermissionRow>())? {
+                if permissions.contains(old.permission) { continue }
+                let _ = saved(try sql"DELETE FROM erp_role_permissions WHERE role = $role AND permission = ${old.permission}".exec())?
+            }
+            for p in permissions {
+                let _ = saved(try sql"INSERT INTO erp_role_permissions (role, permission) VALUES ($role, $p) ON CONFLICT DO NOTHING".exec())?
+            }
+        }
+    })?
+}
+
+@derive(sql.Row)
+struct PermissionRow {
+    permission: str,
+}
+
+/// Gives a user a role in one company, or in all of them without a `company`.
+pub fn Session.grant(s: Session, login: str, role: str, company: Option<str>) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let user = user_id(login)?
+            let r = role_id(role)?
+            let c: Option<i64> = if company is .Some(name) { .Some(company_id(name)?) } else { .None }
+            let _ = unique(try sql"INSERT INTO erp_user_roles (user_id, role, company) VALUES ($user, $r, $c)".exec(), role)?
+        }
+    })?
+}
+
+/// Takes back what [[Session.grant]] gave with the same arguments.
+pub fn Session.revoke(s: Session, login: str, role: str, company: Option<str>) needs { sql.Db } fails { Error } {
+    manage(s, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let user = user_id(login)?
+            let r = role_id(role)?
+            let c: Option<i64> = if company is .Some(name) { .Some(company_id(name)?) } else { .None }
+            let n = saved(try sql"DELETE FROM erp_user_roles WHERE user_id = $user AND role = $r AND company IS NOT DISTINCT FROM $c".exec())?
+            if n == 0 { fail Error.NoRole { name: role.clone() } }
+        }
+    })?
+}
+
+/// One changed row.
+@derive(sql.Row)
+pub struct Change {
+    pub id: i64,
+    /// In UTC, such as `2026-12-30T10:15:00Z`.
+    pub at: str,
+    /// Empty if the change came from outside the program.
+    pub user: str,
+    pub relation: str,
+    /// `insert`, `update` or `delete`.
+    pub action: str,
+    /// The row before and after, as JSON.
+    pub before: Option<str>,
+    pub after: Option<str>,
+}
+
+/// The last changes to a table, newest first, that were made at this company. Somebody with the
+/// permission in all companies sees every change.
+pub fn Session.history(s: Session, relation: str, limit: u32 = 100) -> Vec<Change> needs { sql.Db } fails { Error } {
+    if !s.can(HISTORY)? { fail Error.Denied { permission: HISTORY } }
+    let all = s.can(HISTORY, true)?
+    saved(try sql"SELECT h.id, to_char(h.at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS at, coalesce(u.login, '') AS user, h.relation, h.action, h.before, h.after FROM erp_history h LEFT JOIN erp_users u ON u.id = h.user_id WHERE h.relation = $relation AND ($all OR h.company = ${s.company}) ORDER BY h.id DESC LIMIT ${limit}".query_as<Change>())?
+}

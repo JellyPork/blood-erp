@@ -1,0 +1,173 @@
+/// The books of the companies of an [[erp]]. Each change needs a permission, and the history keeps who
+/// made it.
+namespace erp.accounting
+
+pub enum Error {
+    /// The user may not do it.
+    Core { cause: erp.Error },
+    /// The book refuses it, or could not be saved.
+    Book { cause: ledger.db.Error },
+    /// The session is at another company than the book.
+    OtherCompany,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .Book { cause } => s.push("$cause")
+            .OtherCompany => s.push("this book belongs to another company")
+        }
+    }
+}
+
+/// The permissions of this module.
+pub const READ: str = "accounting.read"
+pub const POST: str = "accounting.post"
+pub const REVERSE: str = "accounting.reverse"
+/// To close a year, and to set or move the lock date.
+pub const CLOSE: str = "accounting.close"
+/// To add, close and reopen accounts, and to add currencies.
+pub const SETTINGS: str = "accounting.settings"
+
+/// Every table that this module needs, in order: those of `erp`, those of `ledger.db`, and its own.
+pub fn migrations() -> Vec<sql.Migration> {
+    let book = ledger.db.migrations()
+    [
+        sql.Migration { version: 1, name: "erp", up: erp.SCHEMA },
+        sql.Migration { version: 2, name: "ledger", up: book[0].up.clone() },
+        sql.Migration { version: 3, name: "accounting", up: TRACK },
+    ]
+}
+
+/// Lines have no history of their own, because they never change and their entry has one.
+priv const TRACK: str = "SELECT erp_track('ledger_books'); SELECT erp_track('ledger_currencies'); SELECT erp_track('ledger_accounts'); SELECT erp_track('ledger_entries');"
+
+/// The book of one company.
+pub struct Accounting {
+    priv company: i64,
+    priv store: ledger.db.Store,
+}
+
+/// Creates the book of the session's company. It needs [[SETTINGS]].
+pub fn create(s: erp.Session, currency: str, places: u8 = 2) -> Accounting needs { sql.Db } fails { Error } {
+    let store = act(s, SETTINGS, |tx: u64| -> ledger.db.Store {
+        provide { sql.InTx(tx) } { saved(try ledger.db.create(name_of(s), currency, places))? }
+    })?
+    Accounting { company: s.company(), store }
+}
+
+/// Opens the book of the session's company. It needs [[READ]].
+pub fn open(s: erp.Session) -> Accounting needs { sql.Db } fails { Error } {
+    let store = act(s, READ, |tx: u64| -> ledger.db.Store {
+        provide { sql.InTx(tx) } { saved(try ledger.db.open(name_of(s)))? }
+    })?
+    Accounting { company: s.company(), store }
+}
+
+/// The book with everything saved so far, to read balances and reports. It needs [[READ]].
+pub fn Accounting.read(mut a: Accounting, s: erp.Session) -> view ledger.Book needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, READ, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.refresh())? }
+    })?
+    a.store.book()
+}
+
+/// See [[ledger.Book.post]]. It needs [[POST]].
+pub fn Accounting.post(mut a: Accounting, s: erp.Session, date: std.time.Date, text: str, lines: Vec<ledger.Line>, reference: Option<str> = .None) -> u64
+    needs { sql.Db } fails { Error }
+{
+    check_company(a, s)?
+    act(s, POST, |tx: u64| -> u64 {
+        provide { sql.InTx(tx) } { saved(try a.store.post(date, text, lines, reference))? }
+    })?
+}
+
+/// See [[ledger.Book.reverse]]. It needs [[REVERSE]].
+pub fn Accounting.reverse(mut a: Accounting, s: erp.Session, id: u64, date: std.time.Date, text: str) -> u64 needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, REVERSE, |tx: u64| -> u64 {
+        provide { sql.InTx(tx) } { saved(try a.store.reverse(id, date, text))? }
+    })?
+}
+
+/// See [[ledger.Book.close]]. It needs [[CLOSE]].
+pub fn Accounting.close(mut a: Accounting, s: erp.Session, date: std.time.Date, into: str, text: str) -> u64 needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, CLOSE, |tx: u64| -> u64 {
+        provide { sql.InTx(tx) } { saved(try a.store.close(date, into, text))? }
+    })?
+}
+
+/// See [[ledger.Book.lock]]. It needs [[CLOSE]].
+pub fn Accounting.lock(mut a: Accounting, s: erp.Session, until: Option<std.time.Date>) needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, CLOSE, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.lock(until))? }
+    })?
+}
+
+/// See [[ledger.Book.add_currency]]. It needs [[SETTINGS]].
+pub fn Accounting.add_currency(mut a: Accounting, s: erp.Session, code: str, places: u8 = 2) needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.add_currency(code, places))? }
+    })?
+}
+
+/// See [[ledger.Book.add_account]]. It needs [[SETTINGS]].
+pub fn Accounting.add_account(mut a: Accounting, s: erp.Session, account: ledger.Account) needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.add_account(account))? }
+    })?
+}
+
+/// See [[ledger.Book.close_account]]. It needs [[SETTINGS]].
+pub fn Accounting.close_account(mut a: Accounting, s: erp.Session, code: str) needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.close_account(code))? }
+    })?
+}
+
+/// See [[ledger.Book.reopen_account]]. It needs [[SETTINGS]].
+pub fn Accounting.reopen_account(mut a: Accounting, s: erp.Session, code: str) needs { sql.Db } fails { Error } {
+    check_company(a, s)?
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } { saved(try a.store.reopen_account(code))? }
+    })?
+}
+
+fn name_of(s: erp.Session) -> str { "company ${s.company()}" }
+
+fn check_company(a: Accounting, s: erp.Session) fails { Error } {
+    if a.company != s.company() { fail Error.OtherCompany }
+}
+
+/// [[erp.Session.act]] with the errors of this module.
+@inline
+fn act<T>(s: erp.Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = admitted(try erp.begin_as(s, permission, false))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    let out = body(tx.id())?
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    out
+}
+
+fn saved<T>(move r: Result<T, ledger.db.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Book { cause: move cause }
+    }
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}

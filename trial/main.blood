@@ -1,0 +1,152 @@
+/// Tests `erp` and its modules in an empty database. `trial/run.sh` starts it.
+namespace trial
+
+@derive(Copy)
+struct Results { failed: u64, passed: u64 }
+
+fn same(mut r: Results, what: str, got: str, want: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if got == want { r.passed += 1; return }
+    r.failed += 1
+    std.sys.Stdio.write_out("FAILED $what\n  got:  $got\n  want: $want\n")?
+}
+
+fn on(month: u8, day: u8) -> std.time.Date { std.time.Date { year: 2026, month: std.time.Month(month), day: std.time.Day(day) } }
+
+fn sale(amount: str) -> Vec<ledger.Line> {
+    let n = decimal.Decimal.parse(amount) ?? decimal.Decimal.MAX
+    [ledger.debit("101", n), ledger.credit("401", n)]
+}
+
+/// The message of an error of `erp`, or "ok".
+fn say(move r: Result<(), erp.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn says<T>(move r: Result<T, erp.accounting.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn enter(login: str, company: str) -> str needs { sql.Db } {
+    match try erp.enter(login, company) { .Ok(_) => "ok", .Err(e) => "$e" }
+}
+
+fn users(mut r: Results) -> erp.Session needs { sql.Db, std.sys.Stdio } fails { erp.Error, std.sys.IoError } {
+    let ana = erp.setup("North", "ana", "Ana")?
+    same(mut r, "second setup", match try erp.setup("X", "x", "X") { .Ok(_) => "ok", .Err(e) => "$e" }, "there are users already")?
+    ana.add_company("South")?
+    same(mut r, "same company", say(try ana.add_company("South")), "'South' already exists")?
+    ana.add_user("beto", "Beto")?
+    ana.add_user("caro", "Caro")?
+    same(mut r, "same user", say(try ana.add_user("beto", "Other")), "'beto' already exists")?
+    same(mut r, "without a role", enter("beto", "North"), "there is no user 'beto'")?
+    ana.set_role("Clerk", ["accounting.read", "accounting.post"])?
+    ana.set_role("Manager", ["erp.admin", "accounting.read"])?
+    ana.grant("beto", "Clerk", .Some("North"))?
+    same(mut r, "same grant", say(try ana.grant("beto", "Clerk", .Some("North"))), "'Clerk' already exists")?
+    same(mut r, "no such role", say(try ana.grant("beto", "Boss", .None)), "there is no role 'Boss'")?
+    same(mut r, "no such company", say(try ana.grant("beto", "Clerk", .Some("West"))), "there is no company 'West'")?
+    let beto = erp.enter("beto", "North")?
+    same(mut r, "other company", enter("beto", "South"), "there is no user 'beto'")?
+    same(mut r, "administrator anywhere", enter("ana", "South"), "ok")?
+    same(mut r, "can", "${beto.can("accounting.post")?} ${beto.can("accounting.close")?} ${beto.can("accounting.post", true)?} ${ana.can("anything", true)?}", "true false false true")?
+
+    // Nobody can raise themselves.
+    same(mut r, "clerk grants", say(try beto.grant("beto", "Administrator", .None)), "you need the permission 'erp.admin'")?
+    same(mut r, "clerk edits a role", say(try beto.set_role("Clerk", ["*"])), "you need the permission 'erp.admin'")?
+    ana.grant("caro", "Manager", .Some("North"))?
+    let caro = erp.enter("caro", "North")?
+    same(mut r, "administrator of one company", say(try caro.grant("caro", "Administrator", .None)), "you need the permission 'erp.admin'")?
+
+    // Somebody has to be left.
+    same(mut r, "turn off the last one", say(try ana.set_active("ana", false)), "somebody has to stay as administrator")?
+    same(mut r, "revoke the last one", say(try ana.revoke("ana", "Administrator", .None)), "somebody has to stay as administrator")?
+    same(mut r, "empty the role", say(try ana.set_role("Administrator", ["accounting.read"])), "somebody has to stay as administrator")?
+    same(mut r, "still there", say(try ana.set_active("caro", true)), "ok")?
+    same(mut r, "revoke what isn't there", say(try ana.revoke("beto", "Clerk", .None)), "there is no role 'Clerk'")?
+    ana
+}
+
+fn books(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails { erp.Error, erp.accounting.Error, sql.Error, std.sys.IoError } {
+    let beto = erp.enter("beto", "North")?
+    same(mut r, "clerk creates a book", says(try erp.accounting.create(beto, "MXN")), "you need the permission 'accounting.settings'")?
+    let north = erp.accounting.create(ana, "MXN")?
+    north.add_account(ana, ledger.Account { code: "101", name: "Cash", kind: .Asset })?
+    north.add_account(ana, ledger.Account { code: "401", name: "Sales", kind: .Income })?
+    same(mut r, "second book", says(try erp.accounting.create(ana, "MXN")), "the book 'company 1' already exists")?
+
+    let mine = erp.accounting.open(beto)?
+    same(mut r, "clerk posts", "${mine.post(beto, on(1, 2), "Sale", sale("10"), .Some("A-1"))?}", "1")?
+    same(mut r, "clerk reverses", says(try mine.reverse(beto, 1, on(1, 3), "x")), "you need the permission 'accounting.reverse'")?
+    same(mut r, "clerk locks", says(try mine.lock(beto, .Some(on(1, 31)))), "you need the permission 'accounting.close'")?
+    same(mut r, "clerk adds an account", says(try mine.add_account(beto, ledger.Account { code: "102", name: "x", kind: .Asset })), "you need the permission 'accounting.settings'")?
+    same(mut r, "the book's own rules", says(try mine.post(beto, on(1, 2), "Again", sale("10"), .Some("A-1"))), "entry 1 already has the reference 'A-1'")?
+    same(mut r, "administrator reverses", "${north.reverse(ana, 1, on(1, 3), "Undone")?}", "2")?
+
+    // Companies don't mix.
+    let south = erp.enter("ana", "South")?
+    same(mut r, "book of another company", says(try north.post(south, on(1, 2), "x", sale("1"))), "this book belongs to another company")?
+    same(mut r, "no book yet", says(try erp.accounting.open(south)), "there is no book 'company 2'")?
+    let other = erp.accounting.create(south, "USD")?
+    same(mut r, "numbers of its own", "${other.read(south)?.len()} ${north.read(ana)?.len()}", "0 2")?
+
+    // A user who is turned off is out at once, with a session in hand.
+    ana.set_active("beto", false)?
+    same(mut r, "turned off", says(try mine.post(beto, on(1, 4), "x", sale("1"))), "you need the permission 'accounting.post'")?
+    same(mut r, "turned off, reading", match try mine.read(beto) { .Ok(_) => "ok", .Err(e) => "$e" }, "you need the permission 'accounting.read'")?
+    same(mut r, "enters again", enter("beto", "North"), "there is no user 'beto'")?
+    ana.set_active("beto", true)?
+
+    // An invoice and its entry are saved together, or neither is.
+    sql.exec_script("CREATE TABLE invoices (id BIGINT PRIMARY KEY, entry BIGINT); SELECT erp_track('invoices')")?
+    same(mut r, "together", "${invoice(mut mine, beto, 7, "A-7")?}", "3")?
+    same(mut r, "same invoice", "${invoice(mut mine, beto, 7, "A-8") ?? 0}", "0")?
+    same(mut r, "neither", "${mine.read(beto)?.len()} ${sql"SELECT count(*) FROM invoices".scalar<i64>()?}", "3 1")?
+    same(mut r, "the next one", "${invoice(mut mine, beto, 8, "A-8")?}", "4")?
+}
+
+/// Posts an entry and then saves its invoice, in one transaction.
+fn invoice(mut a: erp.accounting.Accounting, s: erp.Session, id: i64, reference: str) -> u64 needs { sql.Db } fails { erp.Error, erp.accounting.Error, sql.Error } {
+    s.act("accounting.post", |tx: u64| -> u64 {
+        provide { sql.InTx(tx) } {
+            let entry = a.post(s, on(2, 1), "Invoice $id", sale("20"), .Some(reference.clone()))?
+            let _ = sql"INSERT INTO invoices (id, entry) VALUES ($id, $entry)".exec()?
+            entry
+        }
+    })?
+}
+
+fn history(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails { erp.Error, sql.Error, std.sys.IoError } {
+    let entries = ana.history("ledger_entries")?
+    let who = ""
+    for c in entries { who.push("${c.user} ${c.action} ") }
+    same(mut r, "who posted", who, "beto insert beto insert ana insert beto insert ")?
+    let roles = ana.history("erp_users")?
+    same(mut r, "before and after", "${roles[0].before ?? ""} > ${roles[0].after ?? ""}", "{\"id\": 2, \"name\": \"Beto\", \"login\": \"beto\", \"active\": false} > {\"id\": 2, \"name\": \"Beto\", \"login\": \"beto\", \"active\": true}")?
+    same(mut r, "setup has no user", ana.history("erp_companies")?[1].user, "")?
+    same(mut r, "undone changes leave no trace", "${ana.history("invoices")?.len()}", "2")?
+    same(mut r, "limit", "${ana.history("ledger_entries", 1)?.len()}", "1")?
+    let caro = erp.enter("caro", "North")?
+    same(mut r, "no permission", match try caro.history("erp_users") { .Ok(_) => "ok", .Err(e) => "$e" }, "you need the permission 'erp.history'")?
+    ana.set_role("Auditor", ["erp.history"])?
+    ana.grant("caro", "Auditor", .Some("South"))?
+    let auditor = erp.enter("caro", "South")?
+    same(mut r, "only their company", "${auditor.history("ledger_entries")?.len()} ${auditor.history("ledger_books")?.len()}", "0 1")?
+    for q in ["UPDATE erp_history SET user_id = 1", "DELETE FROM erp_history", "TRUNCATE erp_history"] {
+        same(mut r, q, try { sql.exec_script(q)?; "done" } catch { e => std.text.show(e) }, "Error.Constraint")?
+    }
+    // Plain SQL from outside has no user, but it is there.
+    let _ = sql"UPDATE erp_users SET name = 'Carolina' WHERE login = 'caro'".exec()?
+    let last = ana.history("erp_users", 1)?
+    same(mut r, "from outside", "[${last[0].user}] ${last[0].action}", "[] update")?
+}
+
+pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, sql.Error, pg.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(args[0])?)) } {
+            let r = Results { failed: 0, passed: 0 }
+            same(mut r, "migrations", "${sql.migrate(erp.accounting.migrations())?} ${sql.migrate(erp.accounting.migrations())?}", "3 0")?
+            let ana = users(mut r)?
+            books(mut r, ana)?
+            history(mut r, ana)?
+            std.sys.Stdio.write_out("${r.passed} passed, ${r.failed} failed\n")?
+            if r.failed == 0 { 0 } else { 1 }
+        }
+    }
+}

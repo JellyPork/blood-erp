@@ -1,0 +1,12 @@
+/// `erp.accounting`: a `ledger` book for each company of an `erp`, with permissions.
+Package {
+    name: "erp.accounting"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "ledger.db", source: .Path { path: "../db" }, caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}
