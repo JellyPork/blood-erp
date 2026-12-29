@@ -1,0 +1,17 @@
+namespace erp.suite
+
+/// Creates the tables of every module, or brings them up to date. Run it when your program starts, and
+/// in one program at a time.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { sql.migrate(migrations())? }
+
+/// Once released, a line here never changes. New tables and changes to old ones go at the end.
+pub fn migrations() -> Vec<sql.Migration> {
+    let book = ledger.db.migrations()
+    [
+        sql.Migration { version: 1, name: "erp", up: erp.SCHEMA },
+        sql.Migration { version: 2, name: "ledger", up: book[0].up.clone() },
+        sql.Migration { version: 3, name: "accounting", up: erp.accounting.SCHEMA },
+        sql.Migration { version: 4, name: "contacts", up: erp.contacts.SCHEMA },
+        sql.Migration { version: 5, name: "stock", up: erp.stock.SCHEMA },
+    ]
+}

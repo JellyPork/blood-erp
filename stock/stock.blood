@@ -1,0 +1,415 @@
+/// Products and what each warehouse has of them. Goods are worth their average cost: a receipt adds its
+/// cost to the value of the product, and an issue takes the same part of the value as of the quantity.
+/// Every move that changes the value posts its entry in the same transaction.
+namespace erp.stock
+
+pub enum Error {
+    Core { cause: erp.Error },
+    /// The entry of the move was refused.
+    Books { cause: erp.accounting.Error },
+    /// [[configure]] hasn't run for this company.
+    NotConfigured,
+    NoAccount { code: str },
+    NoProduct { code: str },
+    NoWarehouse { code: str },
+    NoMove { id: i64 },
+    /// The product was turned off.
+    Inactive { code: str },
+    Exists { code: str },
+    BadProduct { reason: str },
+    BadMove { reason: str },
+    /// The warehouse has only `have`.
+    Short { product: str, warehouse: str, have: decimal.Decimal },
+    /// This product already has a move of this kind with this reference.
+    SameReference { reference: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .Books { cause } => s.push("$cause")
+            .NotConfigured => s.push("choose the accounts for stock first")
+            .NoAccount { code } => s.push("there is no account '$code'")
+            .NoProduct { code } => s.push("there is no product '$code'")
+            .NoWarehouse { code } => s.push("there is no warehouse '$code'")
+            .NoMove { id } => s.push("there is no move $id")
+            .Inactive { code } => s.push("the product '$code' is turned off")
+            .Exists { code } => s.push("'$code' already exists")
+            .BadProduct { reason } => s.push(reason)
+            .BadMove { reason } => s.push(reason)
+            .Short { product, warehouse, have } => s.push("warehouse '$warehouse' has only $have of '$product'")
+            .SameReference { reference } => s.push("this product already has a move with the reference '$reference'")
+        }
+    }
+}
+
+pub const READ: str = "stock.read"
+/// To receive, issue and transfer goods. The entries that come out need no permission of accounting.
+pub const MOVE: str = "stock.move"
+/// To correct what a warehouse has, and to reverse a move.
+pub const ADJUST: str = "stock.adjust"
+/// To choose accounts, and to add products and warehouses.
+pub const SETTINGS: str = "stock.settings"
+
+/// The accounts that the entries of a company use.
+@derive(sql.Row)
+pub struct Accounts {
+    /// What the goods are worth. Leave it to this module, so that it matches [[report]].
+    pub stock: str,
+    /// Where the cost of a receipt comes from, such as suppliers or goods to be invoiced.
+    pub received: str,
+    /// The cost of what is sold.
+    pub cost: str,
+    /// Differences found when counting.
+    pub adjustment: str,
+}
+
+/// Chooses the accounts, which have to be in the book. It needs [[SETTINGS]].
+pub fn configure(books: erp.accounting.Accounting, s: erp.Session, a: Accounts) needs { sql.Db } fails { Error } {
+    for code in [a.stock.clone(), a.received.clone(), a.cost.clone(), a.adjustment.clone()] {
+        if !books.has(code) { fail Error.NoAccount { code: code.clone() } }
+    }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"INSERT INTO erp_stock_settings (company, stock_account, received_account, cost_account, adjustment_account) VALUES (${s.company()}, ${a.stock}, ${a.received}, ${a.cost}, ${a.adjustment}) ON CONFLICT (company) DO UPDATE SET stock_account = excluded.stock_account, received_account = excluded.received_account, cost_account = excluded.cost_account, adjustment_account = excluded.adjustment_account".exec())?
+        }
+    })?
+}
+
+pub struct Product {
+    pub code: str,
+    pub name: str,
+    /// What the quantities count, such as `piece` or `kg`.
+    pub unit: str,
+    /// The decimals that a quantity can have, up to 6.
+    pub places: u8 = 0,
+}
+
+/// It needs [[SETTINGS]].
+pub fn add_product(s: erp.Session, p: Product) needs { sql.Db } fails { Error } {
+    if p.code.is_empty() { fail Error.BadProduct { reason: "a product needs a code" } }
+    if p.places > 6 { fail Error.BadProduct { reason: "a quantity can have up to 6 decimals" } }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let id = unique(try sql"INSERT INTO erp_products (company, code, name, unit, places) VALUES (${s.company()}, ${p.code}, ${p.name}, ${p.unit}, ${p.places}) RETURNING id".scalar<i64>(), p.code)?
+            let _ = saved(try sql"INSERT INTO erp_stock_values (product, quantity, value) VALUES ($id, 0, 0)".exec())?
+        }
+    })?
+}
+
+/// A product that is turned off can only be issued, counted or reversed, to use up what is left. It
+/// needs [[SETTINGS]].
+pub fn set_product_active(s: erp.Session, code: str, active: bool) needs { sql.Db } fails { Error } {
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let n = saved(try sql"UPDATE erp_products SET active = $active WHERE company = ${s.company()} AND code = $code".exec())?
+            if n == 0 { fail Error.NoProduct { code: code.clone() } }
+        }
+    })?
+}
+
+/// It needs [[SETTINGS]].
+pub fn add_warehouse(s: erp.Session, code: str, name: str) needs { sql.Db } fails { Error } {
+    if code.is_empty() { fail Error.NoWarehouse { code: code.clone() } }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = unique(try sql"INSERT INTO erp_warehouses (company, code, name) VALUES (${s.company()}, $code, $name)".exec(), code)?
+        }
+    })?
+}
+
+/// Goods that come in. `cost` is for the whole quantity, in the book's currency, and can be 0. It
+/// returns the id of the move. It needs [[MOVE]].
+pub fn receive(
+    mut books: erp.accounting.Accounting, s: erp.Session, date: std.time.Date, product: str, warehouse: str,
+    quantity: decimal.Decimal, cost: decimal.Decimal, reference: Option<str> = .None,
+) -> i64 needs { sql.Db } fails { Error } {
+    if cost.is_negative() { fail Error.BadMove { reason: "the cost can't be negative" } }
+    act(s, MOVE, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let a = hold(s)?
+            let p = find_product(s, product)?
+            if !p.active { fail Error.Inactive { code: product.clone() } }
+            check_quantity(p, quantity)?
+            let to = find_warehouse(s, warehouse)?
+            let value = money(books, cost)?
+            let entry = post(mut books, s, date, "Receipt of $quantity ${p.unit} of $product", a.stock, a.received, value)?
+            save(s, p, "receipt", date, .None, .Some(to), quantity, value, reference, .None, entry)?
+        }
+    })?
+}
+
+/// Goods that go out, at their average cost. It returns the id of the move. It needs [[MOVE]].
+pub fn issue(
+    mut books: erp.accounting.Accounting, s: erp.Session, date: std.time.Date, product: str, warehouse: str,
+    quantity: decimal.Decimal, reference: Option<str> = .None,
+) -> i64 needs { sql.Db } fails { Error } {
+    act(s, MOVE, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let a = hold(s)?
+            let p = find_product(s, product)?
+            check_quantity(p, quantity)?
+            let from = find_warehouse(s, warehouse)?
+            need(p, from, warehouse, quantity)?
+            let value = share(books, p, quantity)?
+            let entry = post(mut books, s, date, "Issue of $quantity ${p.unit} of $product", a.cost, a.stock, value)?
+            save(s, p, "issue", date, .Some(from), .None, quantity, value, reference, .None, entry)?
+        }
+    })?
+}
+
+/// Goods that go from one warehouse to another, which changes no value and posts no entry. It returns the
+/// id of the move. It needs [[MOVE]].
+pub fn transfer(
+    s: erp.Session, date: std.time.Date, product: str, from: str, to: str, quantity: decimal.Decimal, reference: Option<str> = .None,
+) -> i64 needs { sql.Db } fails { Error } {
+    if from == to { fail Error.BadMove { reason: "the warehouses are the same" } }
+    act(s, MOVE, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let p = find_product(s, product)?
+            check_quantity(p, quantity)?
+            let source = find_warehouse(s, from)?
+            let destination = find_warehouse(s, to)?
+            need(p, source, from, quantity)?
+            save(s, p, "transfer", date, .Some(source), .Some(destination), quantity, decimal.Decimal.ZERO, reference, .None, .None)?
+        }
+    })?
+}
+
+/// Corrects what a warehouse has to what somebody counted. It returns the id of the move, or none if the
+/// count was right. Goods that turn up are worth the average cost. If the product had none left, there is
+/// no average, and `cost` has to say what all of them are worth. It needs [[ADJUST]].
+pub fn count(
+    mut books: erp.accounting.Accounting, s: erp.Session, date: std.time.Date, product: str, warehouse: str,
+    counted: decimal.Decimal, cost: Option<decimal.Decimal> = .None, reference: Option<str> = .None,
+) -> Option<i64> needs { sql.Db } fails { Error } {
+    act(s, ADJUST, |tx: u64| -> Option<i64> {
+        provide { sql.InTx(tx) } {
+            let a = hold(s)?
+            let p = find_product(s, product)?
+            if !counted.is_zero() { check_quantity(p, counted)? }
+            let w = find_warehouse(s, warehouse)?
+            let have = level_of(p, w)?
+            let text = "Count of $product: $counted ${p.unit}, not $have"
+            if counted == have {
+                Option<i64>.None
+            } else if counted.lt(have) {
+                let lost = minus(have, counted)?
+                let value = share(books, p, lost)?
+                let entry = post(mut books, s, date, text, a.adjustment, a.stock, value)?
+                .Some(save(s, p, "count", date, .Some(w), .None, lost, value, reference, .None, entry)?)
+            } else {
+                let found = minus(counted, have)?
+                let value = if !p.quantity.is_zero() { share(books, p, found)? } else {
+                    let .Some(c) = cost else { fail Error.BadMove { reason: "there was none left, so say what these are worth" } }
+                    if c.is_negative() { fail Error.BadMove { reason: "the cost can't be negative" } }
+                    money(books, c)?
+                }
+                let entry = post(mut books, s, date, text, a.stock, a.adjustment, value)?
+                .Some(save(s, p, "count", date, .None, .Some(w), found, value, reference, .None, entry)?)
+            }
+        }
+    })?
+}
+
+/// Undoes a move with the opposite one, for the same quantity and the same value. It fails if the goods
+/// aren't there any more, or if taking out their original cost leaves a value that makes no sense. It
+/// returns the id of the new move. It needs [[ADJUST]].
+pub fn reverse(mut books: erp.accounting.Accounting, s: erp.Session, id: i64, date: std.time.Date) -> i64 needs { sql.Db } fails { Error } {
+    act(s, ADJUST, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let found = saved(try sql"SELECT m.kind, p.code AS product, m.source, m.destination, m.quantity, m.value, m.entry, EXISTS (SELECT 1 FROM erp_stock_moves r WHERE r.reverses = m.id) AS undone, m.date > ${"$date"} AS later, m.reverses IS NOT NULL AS reversal FROM erp_stock_moves m JOIN erp_products p ON p.id = m.product WHERE m.company = ${s.company()} AND m.id = $id".query_opt<MoveRow>())?
+            let .Some(m) = found else { fail Error.NoMove { id } }
+            if m.undone { fail Error.BadMove { reason: "move $id was already reversed" } }
+            if m.reversal { fail Error.BadMove { reason: "move $id is a reversal: make the move again instead" } }
+            if m.later { fail Error.BadMove { reason: "a reversal can't come before its move" } }
+            let p = find_product(s, m.product)?
+            let quantity = number(m.quantity)?
+            let value = number(m.value)?
+            if m.destination is .Some(w) {
+                need(p, w, warehouse_code(w)?, quantity)?
+                if m.source is .None {
+                    let left = minus(p.value, value)?
+                    if left.is_negative() || (p.quantity == quantity && !left.is_zero()) {
+                        fail Error.BadMove { reason: "part of what came in is gone at another cost: issue or count the rest instead" }
+                    }
+                }
+            }
+            let entry: Option<u64> = .None
+            if m.entry is .Some(e) { entry = .Some(posted(try books.reverse(s, e, date, "Reversal of stock move $id", ADJUST))?) }
+            save(s, p, m.kind, date, m.destination, m.source, quantity, value, .None, .Some(id), entry)?
+        }
+    })?
+}
+
+@derive(sql.Row)
+struct MoveRow {
+    kind: str,
+    product: str,
+    source: Option<i64>,
+    destination: Option<i64>,
+    quantity: str,
+    value: str,
+    entry: Option<u64>,
+    undone: bool,
+    later: bool,
+    reversal: bool,
+}
+
+struct Found {
+    id: i64,
+    code: str,
+    unit: str,
+    places: u8,
+    active: bool,
+    /// In all warehouses.
+    quantity: decimal.Decimal,
+    value: decimal.Decimal,
+}
+
+@derive(sql.Row)
+struct ProductRow {
+    id: i64,
+    unit: str,
+    places: u8,
+    active: bool,
+    quantity: str,
+    value: str,
+}
+
+/// The accounts of the company. It also holds their row until the transaction ends, so that the moves of
+/// a company go one after another. Take it before anything in the book: two moves that wait for each
+/// other would both fail.
+fn hold(s: erp.Session) -> Accounts needs { sql.Db } fails { Error } {
+    let a = saved(try sql"SELECT stock_account AS stock, received_account AS received, cost_account AS cost, adjustment_account AS adjustment FROM erp_stock_settings WHERE company = ${s.company()} FOR UPDATE".query_opt<Accounts>())?
+    let .Some(a) = a else { fail Error.NotConfigured }
+    a
+}
+
+fn find_product(s: erp.Session, code: str) -> Found needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT p.id, p.unit, p.places, p.active, v.quantity, v.value FROM erp_products p JOIN erp_stock_values v ON v.product = p.id WHERE p.company = ${s.company()} AND p.code = $code".query_opt<ProductRow>())?
+    let .Some(r) = row else { fail Error.NoProduct { code: code.clone() } }
+    Found { id: r.id, code: code.clone(), unit: r.unit.clone(), places: r.places, active: r.active, quantity: number(r.quantity)?, value: number(r.value)? }
+}
+
+fn find_warehouse(s: erp.Session, code: str) -> i64 needs { sql.Db } fails { Error } {
+    let id = saved(try sql"SELECT id FROM erp_warehouses WHERE company = ${s.company()} AND code = $code".scalar_opt<i64>())?
+    let .Some(id) = id else { fail Error.NoWarehouse { code: code.clone() } }
+    id
+}
+
+fn warehouse_code(id: i64) -> str needs { sql.Db } fails { Error } {
+    saved(try sql"SELECT code FROM erp_warehouses WHERE id = $id".scalar<str>())?
+}
+
+fn level_of(p: Found, warehouse: i64) -> decimal.Decimal needs { sql.Db } fails { Error } {
+    number(saved(try sql"SELECT round(coalesce((SELECT quantity FROM erp_stock_levels WHERE product = ${p.id} AND warehouse = $warehouse), 0), CAST(${p.places} AS INT))".scalar<str>())?)?
+}
+
+fn need(p: Found, id: i64, warehouse: str, quantity: decimal.Decimal) needs { sql.Db } fails { Error } {
+    let have = level_of(p, id)?
+    if have.lt(quantity) { fail Error.Short { product: p.code.clone(), warehouse: warehouse.clone(), have } }
+}
+
+fn check_quantity(p: Found, q: decimal.Decimal) fails { Error } {
+    if !q.is_positive() { fail Error.BadMove { reason: "the quantity must be more than 0" } }
+    let exact: Option<decimal.Decimal> = try q.rescale_exact(p.places)
+    if exact is .None { fail Error.BadMove { reason: "'${p.code}' takes up to ${p.places} decimals" } }
+    if q.ge(decimal.Decimal.from_i64(1_000_000_000_000)) { fail Error.BadMove { reason: "the quantity is too large" } }
+}
+
+/// `x` with the decimals of the book.
+fn money(books: erp.accounting.Accounting, x: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    x.rescale_exact(books.places()) catch { _ => fail Error.BadMove { reason: "$x is not an amount of the book's currency" } }
+}
+
+/// The part of the value that goes with `quantity`, rounded to the book's currency. It multiplies
+/// first, so all of the quantity takes exactly all of the value. The database does it, because it has
+/// more digits.
+fn share(books: erp.accounting.Accounting, p: Found, quantity: decimal.Decimal) -> decimal.Decimal needs { sql.Db } fails { Error } {
+    let places = books.places()
+    number(saved(try sql"SELECT round(value * CAST(${"$quantity"} AS NUMERIC) / quantity, CAST($places AS INT)) FROM erp_stock_values WHERE product = ${p.id}".scalar<str>())?)?
+}
+
+/// Posts a value, unless it is 0.
+fn post(mut books: erp.accounting.Accounting, s: erp.Session, date: std.time.Date, text: str, debit: str, credit: str, value: decimal.Decimal) -> Option<u64>
+    needs { sql.Db } fails { Error }
+{
+    if value.is_zero() { return .None }
+    // Whoever may move or count goods may post what comes of it.
+    let permission = if admitted(try s.can(MOVE))? { MOVE } else { ADJUST }
+    .Some(posted(try books.post(s, date, text, [ledger.debit(debit, value), ledger.credit(credit, value)], .None, permission))?)
+}
+
+/// Writes a move, and adds it to the quantities and values. The caller has checked that it is possible.
+fn save(
+    s: erp.Session, p: Found, kind: str, date: std.time.Date, source: Option<i64>, destination: Option<i64>,
+    quantity: decimal.Decimal, value: decimal.Decimal, reference: Option<str>, reverses: Option<i64>, entry: Option<u64>,
+) -> i64 needs { sql.Db } fails { Error } {
+    let q = "$quantity"
+    let v = "$value"
+    let made = try sql"INSERT INTO erp_stock_moves (company, product, kind, date, source, destination, quantity, value, reference, reverses, entry) VALUES (${s.company()}, ${p.id}, $kind, ${"$date"}, $source, $destination, $q, $v, $reference, $reverses, $entry) RETURNING id".scalar<i64>()
+    if made is .Err(cause) && cause is .UniqueViolation { fail Error.SameReference { reference: reference.clone() ?? "" } }
+    let id = saved(move made)?
+    if source is .Some(w) {
+        let _ = saved(try sql"UPDATE erp_stock_levels SET quantity = quantity - CAST($q AS NUMERIC) WHERE product = ${p.id} AND warehouse = $w".exec())?
+    }
+    if destination is .Some(w) {
+        let _ = saved(try sql"INSERT INTO erp_stock_levels (product, warehouse, quantity) VALUES (${p.id}, $w, $q) ON CONFLICT (product, warehouse) DO UPDATE SET quantity = erp_stock_levels.quantity + excluded.quantity".exec())?
+    }
+    if source is .None {
+        let _ = saved(try sql"UPDATE erp_stock_values SET quantity = quantity + CAST($q AS NUMERIC), value = value + CAST($v AS NUMERIC) WHERE product = ${p.id}".exec())?
+    } else if destination is .None {
+        let _ = saved(try sql"UPDATE erp_stock_values SET quantity = quantity - CAST($q AS NUMERIC), value = value - CAST($v AS NUMERIC) WHERE product = ${p.id}".exec())?
+    }
+    id
+}
+
+fn number(s: str) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.parse(s) catch { _ => fail Error.Core { cause: .Database { cause: .Decode } } }
+}
+
+fn minus(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    a.checked_sub(b) catch { _ => fail Error.BadMove { reason: "the quantity is too large" } }
+}
+
+/// [[erp.Session.act]] with the errors of this module.
+@inline
+fn act<T>(s: erp.Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = admitted(try erp.begin_as(s, permission, false))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    let out = body(tx.id())?
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    out
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}
+
+fn posted<T>(move r: Result<T, erp.accounting.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Books { cause: move cause }
+    }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: .Database { cause } }
+    }
+}
+
+fn unique<T>(move r: Result<T, sql.Error>, code: str) -> T fails { Error } {
+    if r is .Err(cause) && cause is .UniqueViolation { fail Error.Exists { code: code.clone() } }
+    saved(move r)?
+}

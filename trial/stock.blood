@@ -1,0 +1,233 @@
+namespace trial
+
+fn dec(s: str) -> decimal.Decimal { decimal.Decimal.parse(s) ?? decimal.Decimal.MAX }
+
+fn told<T>(move r: Result<T, erp.stock.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn heard<T>(move r: Result<T, erp.contacts.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn contacts(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails { erp.Error, erp.contacts.Error, std.sys.IoError } {
+    let id = erp.contacts.add(ana, erp.contacts.Contact { name: "Ferretería López", tax_id: .Some("LOP010101AAA"), customer: true })?
+    let other = erp.contacts.add(ana, erp.contacts.Contact { name: "Acme 100%", supplier: true })?
+    same(mut r, "no kind", heard(try erp.contacts.add(ana, erp.contacts.Contact { name: "X" })), "a contact is a customer, a supplier or both")?
+    same(mut r, "no name", heard(try erp.contacts.add(ana, erp.contacts.Contact { name: "", customer: true })), "a contact needs a name")?
+    same(mut r, "same tax number", heard(try erp.contacts.add(ana, erp.contacts.Contact { name: "Y", tax_id: .Some("LOP010101AAA"), customer: true })), "another contact has the tax number 'LOP010101AAA'")?
+    same(mut r, "search", "${erp.contacts.search(ana)?.len()} ${erp.contacts.search(ana, "lópez")?.len()} ${erp.contacts.search(ana, "lop01")?.len()} ${erp.contacts.search(ana, "%")?.len()} ${erp.contacts.search(ana, "nobody")?.len()}", "2 1 1 1 0")?
+    let c = erp.contacts.get(ana, id)?
+    c.phone = .Some("555")
+    c.active = false
+    erp.contacts.change(ana, c)?
+    same(mut r, "changed", "${erp.contacts.get(ana, id)?.phone ?? ""} ${erp.contacts.search(ana)?.len()}", "555 1")?
+    let south = erp.enter("ana", "South")?
+    same(mut r, "contact of another company", heard(try erp.contacts.get(south, id)), "there is no contact $id")?
+    same(mut r, "change it from there", heard(try erp.contacts.change(south, c)), "there is no contact $id")?
+    same(mut r, "same tax number there", heard(try erp.contacts.add(south, erp.contacts.Contact { name: "Y", tax_id: .Some("LOP010101AAA"), customer: true })), "ok")?
+    let beto = erp.enter("beto", "North")?
+    same(mut r, "clerk reads contacts", heard(try erp.contacts.get(beto, other)), "you need the permission 'contacts.read'")?
+    same(mut r, "clerk adds contacts", heard(try erp.contacts.add(beto, erp.contacts.Contact { name: "Z", customer: true })), "you need the permission 'contacts.edit'")?
+}
+
+/// A new company with its book, accounts and two warehouses.
+fn company(ana: erp.Session, name: str) -> (erp.Session, erp.accounting.Accounting) needs { sql.Db } fails { erp.Error, erp.accounting.Error, erp.stock.Error } {
+    ana.add_company(name)?
+    let s = erp.enter("ana", name)?
+    let books = erp.accounting.create(s, "MXN")?
+    for (code, kind) in [("115", ledger.Kind.Asset), ("201", ledger.Kind.Liability), ("501", ledger.Kind.Expense), ("502", ledger.Kind.Expense)] {
+        books.add_account(s, ledger.Account { code: code.clone(), name: code.clone(), kind })?
+    }
+    erp.stock.configure(books, s, erp.stock.Accounts { stock: "115", received: "201", cost: "501", adjustment: "502" })?
+    erp.stock.add_warehouse(s, "A", "Main")?
+    erp.stock.add_warehouse(s, "B", "Shop")?
+    (s, books)
+}
+
+/// `quantity value` of every product, and the balance of the stock account.
+fn worth(mut books: erp.accounting.Accounting, s: erp.Session) -> str needs { sql.Db } fails { erp.accounting.Error, erp.stock.Error } {
+    let out = ""
+    for v in erp.stock.report(s, on(12, 31))? { out.push("${v.product} ${v.quantity} ${v.value}, ") }
+    "${out}book ${books.read(s)?.balance("115", on(12, 31)) ?? dec("-1")}"
+}
+
+fn stock(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails { erp.Error, erp.accounting.Error, erp.stock.Error, std.sys.IoError } {
+    let (s, books) = company(ana, "West")?
+    erp.stock.add_product(s, erp.stock.Product { code: "NAIL", name: "Nail", unit: "piece" })?
+    erp.stock.add_product(s, erp.stock.Product { code: "WIRE", name: "Wire", unit: "m", places: 2 })?
+    same(mut r, "same product", told(try erp.stock.add_product(s, erp.stock.Product { code: "NAIL", name: "x", unit: "x" })), "'NAIL' already exists")?
+    same(mut r, "unknown account", told(try erp.stock.configure(books, s, erp.stock.Accounts { stock: "999", received: "201", cost: "501", adjustment: "502" })), "there is no account '999'")?
+
+    // 10 for 100.00 and 10 for 200.00 are worth 15.00 each.
+    let first = erp.stock.receive(mut books, s, on(1, 5), "NAIL", "A", dec("10"), dec("100"), .Some("R-1"))?
+    let second = erp.stock.receive(mut books, s, on(1, 6), "NAIL", "B", dec("10"), dec("200"))?
+    same(mut r, "two receipts", worth(mut books, s)?, "NAIL 20 300.00, book 300.00")?
+    let sold = erp.stock.issue(mut books, s, on(1, 7), "NAIL", "A", dec("4"), .Some("S-1"))?
+    same(mut r, "average cost", worth(mut books, s)?, "NAIL 16 240.00, book 240.00")?
+    same(mut r, "cost of sales", "${books.read(s)?.balance("501", on(1, 7)) ?? dec("-1")}", "60.00")?
+    same(mut r, "too many", told(try erp.stock.issue(mut books, s, on(1, 7), "NAIL", "A", dec("7"))), "warehouse 'A' has only 6 of 'NAIL'")?
+    same(mut r, "same reference", told(try erp.stock.issue(mut books, s, on(1, 7), "NAIL", "A", dec("1"), .Some("S-1"))), "this product already has a move with the reference 'S-1'")?
+    erp.stock.transfer(s, on(1, 8), "NAIL", "A", "B", dec("6"))?
+    same(mut r, "transfer", "${erp.stock.level(s, "NAIL", "A")?} ${erp.stock.level(s, "NAIL", "B")?} ${worth(mut books, s)?}", "0 16 NAIL 16 240.00, book 240.00")?
+    same(mut r, "to itself", told(try erp.stock.transfer(s, on(1, 8), "NAIL", "B", "B", dec("1"))), "the warehouses are the same")?
+    same(mut r, "past the end", worth_on(s, on(1, 5))?, "NAIL 10 100.00")?
+
+    // Reversals.
+    same(mut r, "receipt that moved on", told(try erp.stock.reverse(mut books, s, first, on(1, 9))), "warehouse 'A' has only 0 of 'NAIL'")?
+    erp.stock.reverse(mut books, s, sold, on(1, 9))?
+    same(mut r, "returned goods", worth(mut books, s)?, "NAIL 20 300.00, book 300.00")?
+    same(mut r, "twice", told(try erp.stock.reverse(mut books, s, sold, on(1, 9))), "move $sold was already reversed")?
+    same(mut r, "too early", told(try erp.stock.reverse(mut books, s, second, on(1, 1))), "a reversal can't come before its move")?
+    erp.stock.reverse(mut books, s, second, on(1, 9))?
+    same(mut r, "returned receipt", worth(mut books, s)?, "NAIL 10 100.00, book 100.00")?
+    same(mut r, "missing move", told(try erp.stock.reverse(mut books, s, 99999, on(1, 9))), "there is no move 99999")?
+
+    // A third of 100.00 doesn't fit in cents, and the last one takes what is left.
+    erp.stock.receive(mut books, s, on(2, 1), "WIRE", "A", dec("3"), dec("100"))?
+    let costs = ""
+    for _ in 0u64..3 { erp.stock.issue(mut books, s, on(2, 2), "WIRE", "A", dec("1"))? }
+    for m in erp.stock.moves(s, "WIRE")? { costs.push("${m.kind} ${m.value} ") }
+    same(mut r, "thirds", costs, "issue 33.33 issue 33.34 issue 33.33 receipt 100.00 ")?
+    same(mut r, "nothing left", worth(mut books, s)?, "NAIL 10 100.00, book 100.00")?
+    same(mut r, "decimals", told(try erp.stock.receive(mut books, s, on(2, 1), "NAIL", "A", dec("1.5"), dec("1"))), "'NAIL' takes up to 0 decimals")?
+    same(mut r, "no quantity", told(try erp.stock.receive(mut books, s, on(2, 1), "NAIL", "A", dec("0"), dec("1"))), "the quantity must be more than 0")?
+    same(mut r, "negative quantity", told(try erp.stock.issue(mut books, s, on(2, 1), "NAIL", "B", dec("-1"))), "the quantity must be more than 0")?
+    same(mut r, "negative cost", told(try erp.stock.receive(mut books, s, on(2, 1), "NAIL", "A", dec("1"), dec("-1"))), "the cost can't be negative")?
+    same(mut r, "cost with half a cent", told(try erp.stock.receive(mut books, s, on(2, 1), "NAIL", "A", dec("1"), dec("0.005"))), "0.005 is not an amount of the book's currency")?
+
+    // Counting. NAIL has 10 in B... the transfer brought 6 and the reversed receipt took 10, so A has 4.
+    same(mut r, "where they are", "${erp.stock.level(s, "NAIL", "A")?} ${erp.stock.level(s, "NAIL", "B")?}", "4 6")?
+    same(mut r, "right count", "${(erp.stock.count(mut books, s, on(3, 1), "NAIL", "A", dec("4"))?) is .None}", "true")?
+    erp.stock.count(mut books, s, on(3, 1), "NAIL", "A", dec("1"))?
+    same(mut r, "lost", worth(mut books, s)?, "NAIL 7 70.00, book 70.00")?
+    erp.stock.count(mut books, s, on(3, 2), "NAIL", "A", dec("3"))?
+    same(mut r, "found", worth(mut books, s)?, "NAIL 9 90.00, book 90.00")?
+    same(mut r, "differences", "${books.read(s)?.balance("502", on(3, 2)) ?? dec("-1")}", "10.00")?
+    same(mut r, "found without a cost", told(try erp.stock.count(mut books, s, on(3, 2), "WIRE", "A", dec("2"))), "there was none left, so say what these are worth")?
+    erp.stock.count(mut books, s, on(3, 2), "WIRE", "A", dec("2.5"), .Some(dec("5")))?
+    erp.stock.count(mut books, s, on(3, 3), "WIRE", "A", dec("0"))?
+    same(mut r, "all lost", worth(mut books, s)?, "NAIL 9 90.00, book 90.00")?
+
+    // Free goods post nothing.
+    erp.stock.receive(mut books, s, on(3, 4), "WIRE", "A", dec("1"), dec("0"))?
+    same(mut r, "free", "${worth(mut books, s)?} ${erp.stock.moves(s, "WIRE", 1)?[0].entry is .None}", "NAIL 9 90.00, WIRE 1.00 0.00, book 90.00 true")?
+
+    // A receipt whose goods left at another cost.
+    erp.stock.add_product(s, erp.stock.Product { code: "BOLT", name: "Bolt", unit: "piece" })?
+    let cheap = erp.stock.receive(mut books, s, on(4, 1), "BOLT", "A", dec("10"), dec("100"))?
+    let dear = erp.stock.receive(mut books, s, on(4, 1), "BOLT", "A", dec("10"), dec("200"))?
+    erp.stock.issue(mut books, s, on(4, 2), "BOLT", "A", dec("10"))?
+    let why = "part of what came in is gone at another cost: issue or count the rest instead"
+    same(mut r, "value below zero", told(try erp.stock.reverse(mut books, s, dear, on(4, 3))), why)?
+    same(mut r, "value without goods", told(try erp.stock.reverse(mut books, s, cheap, on(4, 3))), why)?
+
+    // The book refuses, so the goods stay.
+    books.lock(s, .Some(on(4, 30)))?
+    same(mut r, "locked", told(try erp.stock.issue(mut books, s, on(4, 30), "NAIL", "A", dec("1"))), "the book is locked until 2026-04-30")?
+    same(mut r, "still there", "${erp.stock.level(s, "NAIL", "A")?}", "3")?
+    erp.stock.set_product_active(s, "NAIL", false)?
+    same(mut r, "turned off", told(try erp.stock.receive(mut books, s, on(5, 1), "NAIL", "A", dec("1"), dec("1"))), "the product 'NAIL' is turned off")?
+    same(mut r, "use it up", told(try erp.stock.issue(mut books, s, on(5, 1), "NAIL", "A", dec("3"))), "ok")?
+
+    // A storekeeper moves goods without any permission of accounting.
+    ana.add_user("dora", "Dora")?
+    ana.set_role("Storekeeper", ["stock.read", "stock.move"])?
+    ana.grant("dora", "Storekeeper", .Some("West"))?
+    let dora = erp.enter("dora", "West")?
+    same(mut r, "storekeeper receives", told(try erp.stock.receive(mut books, dora, on(5, 1), "BOLT", "B", dec("5"), dec("75"))), "ok")?
+    same(mut r, "storekeeper counts", told(try erp.stock.count(mut books, dora, on(5, 1), "BOLT", "B", dec("1"))), "you need the permission 'stock.adjust'")?
+    same(mut r, "storekeeper posts", says(try books.post(dora, on(5, 1), "x", [ledger.debit("115", dec("1")), ledger.credit("201", dec("1"))])), "you need the permission 'accounting.post'")?
+    same(mut r, "who moved it", "${ana_history(ana)?}", "dora")?
+    ana.set_role("Counter", ["stock.adjust"])?
+    ana.add_user("eva", "Eva")?
+    ana.grant("eva", "Counter", .Some("West"))?
+    let eva = erp.enter("eva", "West")?
+    same(mut r, "counter counts", told(try erp.stock.count(mut books, eva, on(5, 1), "BOLT", "B", dec("4"))), "ok")?
+    same(mut r, "counter issues", told(try erp.stock.issue(mut books, eva, on(5, 1), "BOLT", "B", dec("1"))), "you need the permission 'stock.move'")?
+    same(mut r, "counter reads", told(try erp.stock.report(eva, on(5, 1))), "you need the permission 'stock.read'")?
+
+    // Other companies see nothing of it.
+    let south = erp.enter("ana", "South")?
+    same(mut r, "product of another company", told(try erp.stock.level(south, "NAIL", "A")), "there is no product 'NAIL'")?
+    same(mut r, "not configured", told(try erp.stock.transfer(south, on(5, 1), "NAIL", "A", "B", dec("1"))), "choose the accounts for stock first")?
+    let north = erp.enter("ana", "North")?
+    same(mut r, "move of another company", "${erp.stock.report(north, on(12, 31))?.len()}", "0")?
+    for q in ["UPDATE erp_stock_moves SET quantity = 1", "DELETE FROM erp_stock_moves"] {
+        same(mut r, q, try { sql.exec_script(q)?; "done" } catch { e => std.text.show(e) }, "Error.Constraint")?
+    }
+}
+
+fn worth_on(s: erp.Session, date: std.time.Date) -> str needs { sql.Db } fails { erp.stock.Error } {
+    let v = erp.stock.report(s, date)?
+    "${v[0].product} ${v[0].quantity} ${v[0].value}"
+}
+
+fn ana_history(ana: erp.Session) -> str needs { sql.Db } fails { erp.Error } { ana.history("erp_stock_moves", 1)?[0].user.clone() }
+
+/// One product as this test keeps it: thousandths in each warehouse, and cents.
+@derive(Copy)
+struct Shelf { a: u64, b: u64, cents: u64 }
+
+/// 500 random moves, against the same sums in whole numbers.
+fn random_stock(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails { erp.Error, erp.accounting.Error, erp.stock.Error, std.sys.IoError } {
+    let (s, books) = company(ana, "Random")?
+    let codes = ["P0", "P1", "P2"]
+    let shelves: Vec<Shelf> = []
+    for c in codes {
+        erp.stock.add_product(s, erp.stock.Product { code: c.clone(), name: c.clone(), unit: "kg", places: 3 })?
+        shelves.push(Shelf { a: 0, b: 0, cents: 0 })
+    }
+    let rng = std.rand.seeded(77)
+    let wrong: u64 = 0
+    let refused: u64 = 0
+    for _ in 0u64..500 {
+        let i: u64 = rng.below(3)
+        let in_a = rng.below(2) == 0
+        let w = if in_a { "A" } else { "B" }
+        let q = rng.below(20_000) + 1
+        let n = decimal.Decimal.from_u64_scale(q, 3) ?? dec("0")
+        let have = if in_a { shelves[i].a } else { shelves[i].b }
+        let total = shelves[i].a + shelves[i].b
+        let what = rng.below(5)
+        if what < 2 {
+            let cost = rng.below(100_000)
+            erp.stock.receive(mut books, s, on(1, 1), codes[i], w, n, decimal.Decimal.from_u64_scale(cost, 2) ?? dec("0"))?
+            if in_a { shelves[i].a += q } else { shelves[i].b += q }
+            shelves[i].cents += cost
+        } else if what == 2 {
+            let ok = told(try erp.stock.transfer(s, on(1, 1), codes[i], w, if in_a { "B" } else { "A" }, n)) == "ok"
+            if ok != (q <= have) { wrong += 1 }
+            if !ok { refused += 1; continue }
+            if in_a { shelves[i].a -= q; shelves[i].b += q } else { shelves[i].b -= q; shelves[i].a += q }
+        } else {
+            // Often take everything, which must leave no cents.
+            let all = have > 0 && rng.below(3) == 0
+            let take = if all { have } else { q }
+            let ok = told(try erp.stock.issue(mut books, s, on(1, 1), codes[i], w, decimal.Decimal.from_u64_scale(take, 3) ?? dec("0"))) == "ok"
+            if ok != (take <= have) { wrong += 1 }
+            if !ok { refused += 1; continue }
+            shelves[i].cents -= if take == total { shelves[i].cents } else { (2 * shelves[i].cents * take + total) / (2 * total) }
+            if in_a { shelves[i].a -= take } else { shelves[i].b -= take }
+        }
+    }
+    same(mut r, "random moves", "$wrong ${refused > 20}", "0 true")?
+    let cents: u64 = 0
+    for i in 0u64..3 {
+        cents += shelves[i].cents
+        let v = sql_value(codes[i], s)?
+        let want = "${decimal.Decimal.from_u64_scale(shelves[i].a, 3) ?? dec("0")} ${decimal.Decimal.from_u64_scale(shelves[i].b, 3) ?? dec("0")} ${decimal.Decimal.from_u64_scale(shelves[i].cents, 2) ?? dec("0")}"
+        let level_a = erp.stock.level(s, codes[i], "A")?.rescale_exact(3) ?? dec("-1")
+        let level_b = erp.stock.level(s, codes[i], "B")?.rescale_exact(3) ?? dec("-1")
+        same(mut r, "random ${codes[i]}", "$level_a $level_b $v", want)?
+    }
+    same(mut r, "random book", "${books.read(s)?.balance("115", on(1, 1)) ?? dec("-1")}", "${decimal.Decimal.from_u64_scale(cents, 2) ?? dec("0")}")?
+}
+
+fn sql_value(code: str, s: erp.Session) -> decimal.Decimal needs { sql.Db } fails { erp.stock.Error } {
+    for v in erp.stock.report(s, on(12, 31))? { if v.product == code { return v.value.rescale_exact(2) ?? dec("-1") } }
+    dec("0.00")
+}
+
+/// 150 pieces for several programs to fight over.
+fn busy(ana: erp.Session) needs { sql.Db } fails { erp.Error, erp.accounting.Error, erp.stock.Error } {
+    let (s, books) = company(ana, "East")?
+    erp.stock.add_product(s, erp.stock.Product { code: "BUSY", name: "Busy", unit: "piece" })?
+    let _ = erp.stock.receive(mut books, s, on(1, 1), "BUSY", "A", dec("150"), dec("1000"))?
+}

@@ -1,0 +1,13 @@
+/// `erp.stock`: products, warehouses and what is in them, at average cost.
+Package {
+    name: "erp.stock"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
+        Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

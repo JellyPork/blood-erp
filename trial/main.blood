@@ -1,4 +1,7 @@
 /// Tests `erp` and its modules in an empty database. `trial/run.sh` starts it.
+///
+/// `trial URL` runs the checks. `trial URL work N` then takes one piece N times, to run several at once,
+/// and `trial URL left` prints what they left.
 namespace trial
 
 @derive(Copy)
@@ -136,15 +139,40 @@ fn history(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fai
     same(mut r, "from outside", "[${last[0].user}] ${last[0].action}", "[] update")?
 }
 
-pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, sql.Error, pg.Error, std.sys.IoError } {
+pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error, erp.stock.Error, sql.Error, pg.Error, std.Malformed, std.Overflow, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(args[0])?)) } {
+            if args.len() == 3 && args[1] == "work" {
+                let s = erp.enter("ana", "East")?
+                let books = erp.accounting.open(s)?
+                let taken: u64 = 0
+                let bad = false
+                for _ in 0..std.num.parse_u64(args[2])? {
+                    match try erp.stock.issue(mut books, s, on(5, 1), "BUSY", "A", dec("1")) {
+                        .Ok(_) => { taken += 1 }
+                        .Err(e) => { if !(e is .Short { .. }) { bad = true; std.sys.Stdio.write_out("FAILED $e\n")? } }
+                    }
+                }
+                std.sys.Stdio.write_out("took $taken\n")?
+                return if bad { 1 } else { 0 }
+            }
+            if args.len() == 2 && args[1] == "left" {
+                let s = erp.enter("ana", "East")?
+                let books = erp.accounting.open(s)?
+                let issues = sql"SELECT count(*) FROM erp_stock_moves m JOIN erp_products p ON p.id = m.product WHERE p.code = 'BUSY' AND m.kind = 'issue'".scalar<i64>()?
+                std.sys.Stdio.write_out("${erp.stock.level(s, "BUSY", "A")?} left, $issues taken, cost ${books.read(s)?.balance("501", on(5, 1)) ?? dec("-1")}\n")?
+                return 0
+            }
             let r = Results { failed: 0, passed: 0 }
-            same(mut r, "migrations", "${sql.migrate(erp.accounting.migrations())?} ${sql.migrate(erp.accounting.migrations())?}", "3 0")?
+            same(mut r, "migrations", "${erp.suite.migrate()?} ${erp.suite.migrate()?}", "5 0")?
             let ana = users(mut r)?
             books(mut r, ana)?
             history(mut r, ana)?
+            contacts(mut r, ana)?
+            stock(mut r, ana)?
+            random_stock(mut r, ana)?
+            busy(ana)?
             std.sys.Stdio.write_out("${r.passed} passed, ${r.failed} failed\n")?
             if r.failed == 0 { 0 } else { 1 }
         }

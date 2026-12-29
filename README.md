@@ -1,7 +1,7 @@
 # blood-erp
 
 The start of an open source ERP in [Blood](https://github.com/anomalyco/blood), on PostgreSQL. So far it has
-users, permissions, a history of changes and accounting. There are no screens yet: these are packages to
+users, permissions, a history of changes, accounting, contacts and stock. There are no screens yet: these are packages to
 call from a program.
 
 It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't run a company on it.
@@ -12,9 +12,12 @@ It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't r
 | `db/` | `ledger.db` | Saves a `ledger` book in PostgreSQL |
 | `core/` | `erp` | Companies, users, roles, permissions and history |
 | `accounting/` | `erp.accounting` | A book for each company, with permissions |
+| `contacts/` | `erp.contacts` | Customers and suppliers |
+| `stock/` | `erp.stock` | Products, warehouses and what is in them |
+| `suite/` | `erp.suite` | Creates the tables of all of them |
 
 ```blood
-sql.migrate(erp.accounting.migrations())?
+erp.suite.migrate()?
 let ana = erp.setup("North", "ana", "Ana")?
 ana.add_user("beto", "Beto")?
 ana.set_role("Clerk", ["accounting.read", "accounting.post"])?
@@ -55,6 +58,27 @@ session.act("sales.invoice", |tx: u64| -> u64 {
     }
 })?
 ```
+
+## Stock
+
+```blood
+erp.stock.configure(book, ana, erp.stock.Accounts { stock: "115", received: "201", cost: "501", adjustment: "502" })?
+erp.stock.add_warehouse(ana, "A", "Main")?
+erp.stock.add_product(ana, erp.stock.Product { code: "NAIL", name: "Nail", unit: "piece" })?
+
+erp.stock.receive(mut book, ana, date, "NAIL", "A", ten, hundred)?    // 10 pieces for 100.00
+erp.stock.issue(mut book, ana, date, "NAIL", "A", four)?              // 4 of them cost 40.00
+```
+
+- Goods are worth their average cost, over all the warehouses of a company. There is no FIFO.
+- `receive`, `issue`, `count` and `reverse` post their entry in the same transaction. If the book refuses
+  it, for example because the month is locked, the goods don't move either.
+- A warehouse can't have less than nothing.
+- A move with an earlier date takes the average cost of now, and later moves keep the cost they had.
+- Issuing the last piece takes all the value that is left, so no cents stay behind.
+- Leave the stock account to this module. Then its balance equals the total of `erp.stock.report`.
+- The moves of a company go one after another, so many at once wait for each other.
+- There are no lots, serial numbers, expiry dates or other units for the same product.
 
 ## Tests
 

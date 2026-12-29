@@ -1,0 +1,85 @@
+namespace erp.stock
+
+/// It goes after the tables of `erp.accounting`. `erp_stock_values` and `erp_stock_levels` are the sums
+/// of `erp_stock_moves`.
+pub const SCHEMA: str = r#"
+CREATE TABLE erp_stock_settings (
+    company BIGINT PRIMARY KEY REFERENCES erp_companies,
+    stock_account TEXT NOT NULL,
+    received_account TEXT NOT NULL,
+    cost_account TEXT NOT NULL,
+    adjustment_account TEXT NOT NULL
+);
+
+CREATE TABLE erp_products (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    code TEXT NOT NULL CHECK (code <> ''),
+    name TEXT NOT NULL,
+    unit TEXT NOT NULL,
+    places BIGINT NOT NULL CHECK (places BETWEEN 0 AND 6),
+    active BOOLEAN NOT NULL DEFAULT true,
+    UNIQUE (company, code),
+    UNIQUE (company, id)
+);
+
+CREATE TABLE erp_warehouses (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    code TEXT NOT NULL CHECK (code <> ''),
+    name TEXT NOT NULL,
+    UNIQUE (company, code),
+    UNIQUE (company, id)
+);
+
+CREATE TABLE erp_stock_values (
+    product BIGINT PRIMARY KEY REFERENCES erp_products,
+    quantity NUMERIC NOT NULL CHECK (quantity >= 0 AND quantity < 1e15),
+    value NUMERIC NOT NULL CHECK (value >= 0),
+    CHECK (quantity > 0 OR value = 0)
+);
+
+CREATE TABLE erp_stock_levels (
+    product BIGINT NOT NULL REFERENCES erp_products,
+    warehouse BIGINT NOT NULL REFERENCES erp_warehouses,
+    quantity NUMERIC NOT NULL CHECK (quantity >= 0),
+    PRIMARY KEY (product, warehouse)
+);
+
+CREATE TABLE erp_stock_moves (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    product BIGINT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('receipt', 'issue', 'transfer', 'count')),
+    date DATE NOT NULL,
+    source BIGINT,
+    destination BIGINT,
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
+    value NUMERIC NOT NULL CHECK (value >= 0),
+    reference TEXT,
+    reverses BIGINT UNIQUE REFERENCES erp_stock_moves,
+    entry BIGINT,
+    CHECK (source IS NOT NULL OR destination IS NOT NULL),
+    CHECK (source <> destination),
+    UNIQUE (company, product, kind, reference),
+    FOREIGN KEY (company, product) REFERENCES erp_products (company, id),
+    FOREIGN KEY (company, source) REFERENCES erp_warehouses (company, id),
+    FOREIGN KEY (company, destination) REFERENCES erp_warehouses (company, id)
+);
+
+CREATE INDEX erp_stock_moves_product ON erp_stock_moves (product, id);
+
+CREATE FUNCTION erp_keep_moves() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    RAISE EXCEPTION 'stock moves never change: reverse them instead' USING ERRCODE = 'check_violation';
+END
+$body$;
+
+CREATE TRIGGER erp_stock_moves_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON erp_stock_moves
+    FOR EACH STATEMENT EXECUTE FUNCTION erp_keep_moves();
+
+SELECT erp_track('erp_stock_settings');
+SELECT erp_track('erp_products');
+SELECT erp_track('erp_warehouses');
+SELECT erp_track('erp_stock_moves');
+"#

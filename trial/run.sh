@@ -13,3 +13,12 @@ blood build trial.main -o "$bin/trial"
 drop
 "$psql" -q "$server/postgres?sslmode=disable" -c "CREATE DATABASE erp_trial"
 "$bin/trial" "$server/erp_trial?sslmode=disable"
+
+# Four programs want 200 pieces, and there are 150.
+url="$server/erp_trial?sslmode=disable"
+pids=
+for _ in 1 2 3 4; do "$bin/trial" "$url" work 50 & pids="$pids $!"; done
+for p in $pids; do wait "$p"; done
+left=$("$bin/trial" "$url" left)
+echo "$left"
+[ "$left" = "0 left, 150 taken, cost 1000.00" ]

@@ -1,0 +1,10 @@
+/// `erp.contacts`: the customers and suppliers of each company.
+Package {
+    name: "erp.contacts"
+    version: "0.1.0"
+    caps: [.Clock]
+    deps: [
+        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

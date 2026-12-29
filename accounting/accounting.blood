@@ -30,18 +30,9 @@ pub const CLOSE: str = "accounting.close"
 /// To add, close and reopen accounts, and to add currencies.
 pub const SETTINGS: str = "accounting.settings"
 
-/// Every table that this module needs, in order: those of `erp`, those of `ledger.db`, and its own.
-pub fn migrations() -> Vec<sql.Migration> {
-    let book = ledger.db.migrations()
-    [
-        sql.Migration { version: 1, name: "erp", up: erp.SCHEMA },
-        sql.Migration { version: 2, name: "ledger", up: book[0].up.clone() },
-        sql.Migration { version: 3, name: "accounting", up: TRACK },
-    ]
-}
-
 /// Lines have no history of their own, because they never change and their entry has one.
-priv const TRACK: str = "SELECT erp_track('ledger_books'); SELECT erp_track('ledger_currencies'); SELECT erp_track('ledger_accounts'); SELECT erp_track('ledger_entries');"
+/// It goes after the tables of `erp` and of `ledger.db`.
+pub const SCHEMA: str = "SELECT erp_track('ledger_books'); SELECT erp_track('ledger_currencies'); SELECT erp_track('ledger_accounts'); SELECT erp_track('ledger_entries');"
 
 /// The book of one company.
 pub struct Accounting {
@@ -74,20 +65,27 @@ pub fn Accounting.read(mut a: Accounting, s: erp.Session) -> view ledger.Book ne
     a.store.book()
 }
 
-/// See [[ledger.Book.post]]. It needs [[POST]].
-pub fn Accounting.post(mut a: Accounting, s: erp.Session, date: std.time.Date, text: str, lines: Vec<ledger.Line>, reference: Option<str> = .None) -> u64
+/// The decimals of the book's currency.
+pub fn Accounting.places(a: Accounting) -> u8 { a.store.book().places() }
+
+/// Whether the book, as of the last time it was used here, has this account.
+pub fn Accounting.has(a: Accounting, account: str) -> bool { (try a.store.book().account(account)) is .Ok(_) }
+
+/// See [[ledger.Book.post]]. It needs [[POST]], or the `permission` that a module names to post what
+/// comes out of its own work, such as a delivery.
+pub fn Accounting.post(mut a: Accounting, s: erp.Session, date: std.time.Date, text: str, lines: Vec<ledger.Line>, reference: Option<str> = .None, permission: str = "accounting.post") -> u64
     needs { sql.Db } fails { Error }
 {
     check_company(a, s)?
-    act(s, POST, |tx: u64| -> u64 {
+    act(s, permission, |tx: u64| -> u64 {
         provide { sql.InTx(tx) } { saved(try a.store.post(date, text, lines, reference))? }
     })?
 }
 
-/// See [[ledger.Book.reverse]]. It needs [[REVERSE]].
-pub fn Accounting.reverse(mut a: Accounting, s: erp.Session, id: u64, date: std.time.Date, text: str) -> u64 needs { sql.Db } fails { Error } {
+/// See [[ledger.Book.reverse]]. It needs [[REVERSE]], or another `permission` as in [[Accounting.post]].
+pub fn Accounting.reverse(mut a: Accounting, s: erp.Session, id: u64, date: std.time.Date, text: str, permission: str = "accounting.reverse") -> u64 needs { sql.Db } fails { Error } {
     check_company(a, s)?
-    act(s, REVERSE, |tx: u64| -> u64 {
+    act(s, permission, |tx: u64| -> u64 {
         provide { sql.InTx(tx) } { saved(try a.store.reverse(id, date, text))? }
     })?
 }

@@ -1,5 +1,5 @@
 Workspace {
-    members: ["ledger", "db", "core", "accounting", "live", "trial", "example", "bench"]
+    members: ["ledger", "db", "core", "accounting", "contacts", "stock", "suite", "live", "trial", "example", "bench"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["sql.pg", "tls"], caps: [.Fs] }

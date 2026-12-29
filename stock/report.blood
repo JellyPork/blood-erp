@@ -1,0 +1,66 @@
+namespace erp.stock
+
+/// What a warehouse has of a product now. It needs [[READ]].
+pub fn level(s: erp.Session, product: str, warehouse: str) -> decimal.Decimal needs { sql.Db } fails { Error } {
+    allow(s)?
+    level_of(find_product(s, product)?, find_warehouse(s, warehouse)?)?
+}
+
+pub struct Valued {
+    pub product: str,
+    pub name: str,
+    pub unit: str,
+    /// In all warehouses.
+    pub quantity: decimal.Decimal,
+    /// What they cost, in the book's currency.
+    pub value: decimal.Decimal,
+}
+
+@derive(sql.Row)
+struct ValuedRow {
+    product: str,
+    name: str,
+    unit: str,
+    quantity: str,
+    value: str,
+}
+
+/// The products that the company has, with their value, at the end of `date`. The total equals the
+/// balance of the stock account on that day, as long as nothing else posts to it. It needs [[READ]].
+pub fn report(s: erp.Session, date: std.time.Date) -> Vec<Valued> needs { sql.Db } fails { Error } {
+    allow(s)?
+    let rows = saved(try sql"SELECT p.code AS product, p.name, p.unit, round(sum(CASE WHEN m.source IS NULL THEN m.quantity ELSE -m.quantity END), CAST(p.places AS INT)) AS quantity, sum(CASE WHEN m.source IS NULL THEN m.value ELSE -m.value END) AS value FROM erp_stock_moves m JOIN erp_products p ON p.id = m.product WHERE m.company = ${s.company()} AND m.date <= ${"$date"} AND (m.source IS NULL OR m.destination IS NULL) GROUP BY p.id HAVING sum(CASE WHEN m.source IS NULL THEN m.quantity ELSE -m.quantity END) <> 0 OR sum(CASE WHEN m.source IS NULL THEN m.value ELSE -m.value END) <> 0 ORDER BY p.code".query_as<ValuedRow>())?
+    let out: Vec<Valued> = []
+    for r in rows {
+        out.push(Valued { product: r.product.clone(), name: r.name.clone(), unit: r.unit.clone(), quantity: number(r.quantity)?, value: number(r.value)? })
+    }
+    out
+}
+
+@derive(sql.Row)
+pub struct Moved {
+    pub id: i64,
+    pub date: str,
+    /// `receipt`, `issue`, `transfer` or `count`.
+    pub kind: str,
+    /// Warehouse codes. A receipt has no `source`, and an issue no `destination`.
+    pub source: Option<str>,
+    pub destination: Option<str>,
+    pub quantity: str,
+    pub value: str,
+    pub reference: Option<str>,
+    pub reverses: Option<i64>,
+    /// The entry in the book, if the move had a value.
+    pub entry: Option<u64>,
+}
+
+/// The last moves of a product, newest first. It needs [[READ]].
+pub fn moves(s: erp.Session, product: str, limit: u32 = 100) -> Vec<Moved> needs { sql.Db } fails { Error } {
+    allow(s)?
+    let p = find_product(s, product)?
+    saved(try sql"SELECT m.id, to_char(m.date, 'YYYY-MM-DD') AS date, m.kind, a.code AS source, b.code AS destination, round(m.quantity, CAST(${p.places} AS INT)) AS quantity, m.value, m.reference, m.reverses, m.entry FROM erp_stock_moves m LEFT JOIN erp_warehouses a ON a.id = m.source LEFT JOIN erp_warehouses b ON b.id = m.destination WHERE m.product = ${p.id} ORDER BY m.id DESC LIMIT $limit".query_as<Moved>())?
+}
+
+fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
+    if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
+}

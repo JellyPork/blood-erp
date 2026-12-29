@@ -48,6 +48,12 @@ pub fn Book.new(currency: str, places: u8 = 2) -> Book fails { Error } {
     b
 }
 
+/// The code of the book's own currency.
+pub fn Book.currency(b: Book) -> str { b.currencies[0].code.clone() }
+
+/// The decimals of the book's own currency.
+pub fn Book.places(b: Book) -> u8 { b.currencies[0].places }
+
 /// Lets lines carry amounts in `code`. `places` is at most 8.
 pub fn Book.add_currency(mut b: Book, code: str, places: u8 = 2) fails { Error } {
     if code.is_empty() { fail Error.BadCurrency { code: code.clone(), reason: "it needs a code" } }

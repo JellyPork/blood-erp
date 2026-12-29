@@ -1,0 +1,134 @@
+/// The customers and suppliers of each company of an [[erp]].
+namespace erp.contacts
+
+pub enum Error {
+    Core { cause: erp.Error },
+    NoContact { id: i64 },
+    /// It needs a name, or to be a customer or a supplier.
+    BadContact { reason: str },
+    /// Another contact of the company has this tax number.
+    SameTaxId { tax_id: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .NoContact { id } => s.push("there is no contact $id")
+            .BadContact { reason } => s.push(reason)
+            .SameTaxId { tax_id } => s.push("another contact has the tax number '$tax_id'")
+        }
+    }
+}
+
+pub const READ: str = "contacts.read"
+pub const EDIT: str = "contacts.edit"
+
+/// It goes after the tables of `erp`.
+pub const SCHEMA: str = r#"
+CREATE TABLE erp_contacts (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    name TEXT NOT NULL CHECK (name <> ''),
+    tax_id TEXT,
+    email TEXT,
+    phone TEXT,
+    customer BOOLEAN NOT NULL,
+    supplier BOOLEAN NOT NULL,
+    active BOOLEAN NOT NULL,
+    UNIQUE (company, tax_id),
+    UNIQUE (company, id),
+    CHECK (customer OR supplier)
+);
+SELECT erp_track('erp_contacts');
+"#
+
+@derive(sql.Row)
+pub struct Contact {
+    /// [[add]] chooses it.
+    pub id: i64 = 0,
+    pub name: str,
+    pub tax_id: Option<str> = .None,
+    pub email: Option<str> = .None,
+    pub phone: Option<str> = .None,
+    pub customer: bool = false,
+    pub supplier: bool = false,
+    /// Turn it off instead of deleting, so that old documents keep their contact.
+    pub active: bool = true,
+}
+
+/// Saves a new contact and returns its id. It needs [[EDIT]].
+pub fn add(s: erp.Session, c: Contact) -> i64 needs { sql.Db } fails { Error } {
+    check(c)?
+    act(s, EDIT, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            taken(try sql"INSERT INTO erp_contacts (company, name, tax_id, email, phone, customer, supplier, active) VALUES (${s.company()}, ${c.name}, ${c.tax_id}, ${c.email}, ${c.phone}, ${c.customer}, ${c.supplier}, ${c.active}) RETURNING id".scalar<i64>(), c)?
+        }
+    })?
+}
+
+/// Replaces the contact that has the id of `c`. It needs [[EDIT]].
+pub fn change(s: erp.Session, c: Contact) needs { sql.Db } fails { Error } {
+    check(c)?
+    act(s, EDIT, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let n = taken(try sql"UPDATE erp_contacts SET name = ${c.name}, tax_id = ${c.tax_id}, email = ${c.email}, phone = ${c.phone}, customer = ${c.customer}, supplier = ${c.supplier}, active = ${c.active} WHERE company = ${s.company()} AND id = ${c.id}".exec(), c)?
+            if n == 0 { fail Error.NoContact { id: c.id } }
+        }
+    })?
+}
+
+/// It needs [[READ]].
+pub fn get(s: erp.Session, id: i64) -> Contact needs { sql.Db } fails { Error } {
+    allow(s)?
+    let found = saved(try sql"SELECT id, name, tax_id, email, phone, customer, supplier, active FROM erp_contacts WHERE company = ${s.company()} AND id = $id".query_opt<Contact>())?
+    let .Some(c) = found else { fail Error.NoContact { id } }
+    c
+}
+
+/// The active contacts whose name or tax number contains `text`, in any case, sorted by name. It needs
+/// [[READ]].
+pub fn search(s: erp.Session, text: str = "", limit: u32 = 100) -> Vec<Contact> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT id, name, tax_id, email, phone, customer, supplier, active FROM erp_contacts WHERE company = ${s.company()} AND active AND (strpos(lower(name), lower($text)) > 0 OR strpos(lower(coalesce(tax_id, '')), lower($text)) > 0) ORDER BY name, id LIMIT $limit".query_as<Contact>())?
+}
+
+fn check(c: Contact) fails { Error } {
+    if c.name.is_empty() { fail Error.BadContact { reason: "a contact needs a name" } }
+    if !c.customer && !c.supplier { fail Error.BadContact { reason: "a contact is a customer, a supplier or both" } }
+}
+
+fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
+    if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
+}
+
+/// [[erp.Session.act]] with the errors of this module.
+@inline
+fn act<T>(s: erp.Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = admitted(try erp.begin_as(s, permission, false))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    let out = body(tx.id())?
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    out
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: .Database { cause } }
+    }
+}
+
+fn taken<T>(move r: Result<T, sql.Error>, c: Contact) -> T fails { Error } {
+    if r is .Err(cause) && cause is .UniqueViolation { fail Error.SameTaxId { tax_id: c.tax_id.clone() ?? "" } }
+    saved(move r)?
+}
