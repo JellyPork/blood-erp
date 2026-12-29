@@ -6,7 +6,7 @@ struct Forms { next: u64, sent: Map<str, bool> }
 /// Serves the pages at `origin`, such as `https://erp.example.com`, and as nobody until they sign in. It
 /// answers only to that name, and takes only forms that it gave to the same session, so that a page of
 /// somebody else can neither read nor send any.
-pub layer Pages(origin: str, move secret: Vec<u8>): http.App needs { sql.Db, std.sys.Random } {
+pub layer Pages(origin: str, move secret: Vec<u8>): http.App needs { Modules, sql.Db, std.sys.Random } {
     let forms: std.sync.Shared<std.sync.Mutex<Forms>> = std.sync.Shared.new_mutex<Forms>(Forms { next: 0, sent: Map<str, bool>.new() })
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -22,6 +22,15 @@ pub layer Pages(origin: str, move secret: Vec<u8>): http.App needs { sql.Db, std
         b.add(.Get, "/sign-in", 9)?
         b.add(.Get, "/account", 10)?
         b.add(.Get, "/users", 11)?
+        b.add(.Get, "/roles", 12)?
+        b.add(.Get, "/m/{module}", 13)?
+        b.add(.Get, "/m/{module}/{a}", 14)?
+        b.add(.Get, "/m/{module}/{a}/{b}", 15)?
+        b.add(.Post, "/roles/{action}", 29)?
+        b.add(.Post, "/book/{action}", 30)?
+        b.add(.Post, "/m/{module}/{a}", 31)?
+        b.add(.Post, "/m/{module}/{a}/{b}", 32)?
+        b.add(.Post, "/m/{module}/{a}/{b}/{c}", 33)?
         b.add(.Post, "/sign-in", 25)?
         b.add(.Post, "/sign-out", 26)?
         b.add(.Post, "/account/{action}", 27)?
@@ -43,7 +52,7 @@ pub layer Pages(origin: str, move secret: Vec<u8>): http.App needs { sql.Db, std
 const STALE: str = "This form was already sent, or is too old. Check what happened before you send it again."
 
 fn answer(origin: str, secret: [u8], forms: std.sync.Shared<std.sync.Mutex<Forms>>, req: http.Request) -> http.Response
-    needs { sql.Db, std.sys.Random } fails { Problem }
+    needs { Modules, sql.Db, std.sys.Random } fails { Problem }
 {
     // Any other name means that a page of somebody else points here.
     let host = req.header("host") ?? ""
@@ -97,13 +106,16 @@ fn answer(origin: str, secret: [u8], forms: std.sync.Shared<std.sync.Mutex<Forms
     let page = Page { s, company, login: v.login.clone(), ticket, temporary: v.temporary, nav: nav(s, v.temporary)? }
     let first = req.param(0) ?? ""
     if v.temporary && req.route_id != 10 && !(req.route_id == 27 && first == "password") { return go("/account") }
-    if req.route_id < 20 { return show(page, req.route_id, first, "", []) }
+    if req.route_id < 20 { return show(page, req.route_id, first, parts_of(req, 0), "", []) }
 
     let done: Result<Done, Problem> = if !fresh { .Err(Problem { text: STALE.clone() }) } else {
         try {
             match req.route_id {
                 27 => change_account(page, token, first, form)?
                 28 => manage_users(page, first, form)?
+                29 => save_role(page, form)?
+                30 => add_account(page, form)?
+                31 | 32 | 33 => Modules.act(first, page, parts_of(req, 1), req.param(req.param_count.to_u64() - 1) ?? "", form)?
                 _ => Done.Go { to: act(s, req.route_id, first, req.param(1) ?? "", form)? }
             }
         }
@@ -112,12 +124,23 @@ fn answer(origin: str, secret: [u8], forms: std.sync.Shared<std.sync.Mutex<Forms
         .Ok(.Go { to }) => go(to)
         .Ok(.Show { title, body }) => http.Response.html(200, frame(page, title, "", body))
         .Ok(.Token { token: made }) => with_token(go("/"), cookie, made, secure)?
-        .Err(e) => show(page, form_of(req.route_id), first, e.text, form)
+        .Err(e) => show(page, form_of(req.route_id), first, parts_of(req, 1), e.text, form)
     }
 }
 
+/// The parts of the path after the name of a module, without the last `drop`.
+fn parts_of(req: http.Request, drop: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 1
+    while i + drop < req.param_count.to_u64() {
+        out.push(req.param(i) ?? "")
+        i += 1
+    }
+    out
+}
+
 /// What to do after a form.
-enum Done {
+pub enum Done {
     Go { to: str },
     Show { title: str, body: html.Html },
     /// The session has another token now.
@@ -147,13 +170,17 @@ fn change_account(p: Page, token: str, action: str, form: [(str, str)]) -> Done 
 }
 
 /// Links to what this user can read.
-fn nav(s: erp.Session, temporary: bool) -> html.Html needs { sql.Db } fails { Problem } {
+fn nav(s: erp.Session, temporary: bool) -> html.Html needs { Modules, sql.Db } fails { Problem } {
     if temporary { return html.Html.empty() }
     let links: Vec<html.Html> = []
-    for (permission, path, name) in [("sales.read", "/", "Orders"), ("sales.read", "/invoices", "Invoices"), ("contacts.read", "/contacts", "Contacts"), ("stock.read", "/stock", "Stock"), ("accounting.read", "/book", "Book")] {
-        if ok(try s.can(permission))? { links.push(html"<a href=\"$path\">$name</a>") }
-    }
-    if ok(try s.can(erp.ADMIN, true))? { links.push(html"<a href=\"/users\">Users</a>") }
+    let all: Vec<Link> = [
+        Link { permission: "sales.read", path: "/", name: "Orders" }, Link { permission: "sales.read", path: "/invoices", name: "Invoices" }
+        Link { permission: "contacts.read", path: "/contacts", name: "Contacts" }, Link { permission: "stock.read", path: "/stock", name: "Stock" }
+    ]
+    for m in Modules.all() { for l in m.links { all.push(l.clone()) } }
+    all.push(Link { permission: "accounting.read", path: "/book", name: "Book" })
+    for l in all { if ok(try s.can(l.permission))? { links.push(html"<a href=\"${l.path}\">${l.name}</a>") } }
+    if ok(try s.can(erp.ADMIN, true))? { links.push(html"<a href=\"/users\">Users</a><a href=\"/roles\">Roles</a>") }
     html"$links"
 }
 
@@ -166,14 +193,18 @@ fn form_of(route: u32) -> u32 {
         23 => 6
         27 => 10
         28 => 11
+        29 => 12
+        30 => 8
+        31 | 32 | 33 => 13
         _ => 7
     }
 }
 
-struct Page {
-    s: erp.Session,
-    company: str,
-    login: str,
+/// Who asks for a page, and where they work.
+pub struct Page {
+    pub s: erp.Session,
+    pub company: str,
+    pub login: str,
     ticket: str,
     /// They have to change their password first.
     temporary: bool,
@@ -181,10 +212,10 @@ struct Page {
 }
 
 /// Whether to show a form. The packages check it again when it is sent.
-fn may(p: Page, permission: str) -> bool needs { sql.Db } fails { Problem } { ok(try p.s.can(permission))? }
+pub fn may(p: Page, permission: str) -> bool needs { sql.Db } fails { Problem } { ok(try p.s.can(permission))? }
 
 /// A page. After a refused form it says why in `problem`, and `form` has what was written.
-fn show(p: Page, route: u32, id: str, problem: str, form: [(str, str)]) -> http.Response needs { sql.Db } {
+fn show(p: Page, route: u32, id: str, at: Vec<str>, problem: str, form: Vec<(str, str)>) -> http.Response needs { Modules, sql.Db } {
     let made: Result<(str, html.Html), Problem> = try {
         match route {
         0 => orders(p)?
@@ -196,6 +227,8 @@ fn show(p: Page, route: u32, id: str, problem: str, form: [(str, str)]) -> http.
         7 => stock(p)?
         10 => account(p)?
         11 => users(p)?
+        12 => roles(p)?
+        13 | 14 | 15 => Modules.show(id, p, at, form)?
         _ => book(p)?
         }
     }
@@ -397,10 +430,26 @@ fn book(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
         let name = if (try b.account(r.account)) is .Ok(a) { a.name.clone() } else { "" }
         rows.push(html"<tr><td>${r.account}</td><td>$name</td><td class=\"n\">${"${r.opening}"}</td><td class=\"n\">${"${r.debit}"}</td><td class=\"n\">${"${r.credit}"}</td><td class=\"n\">${"${r.closing}"}</td></tr>")
     }
+    let add = if !may(p, "accounting.settings")? { html.Html.empty() } else { html"<form class=\"card\" method=\"post\" action=\"/book/account\">${ticket(p)}<h2>Add an account</h2><div class=\"fields\"><label>Code<input name=\"code\" required></label><label>Name<input name=\"name\" required></label><label>Kind<select name=\"kind\"><option>Asset</option><option>Liability</option><option>Equity</option><option>Income</option><option>Expense</option></select></label></div><button>Add account</button></form>" }
     ("Book", html"""
     <p>Trial balance from ${"$first"} to ${"$day"}, in ${b.currency()}. What is on the credit side is negative.</p>
     <div class="wide"><table><thead><tr><th>Account</th><th>Name</th><th class="n">Opening</th><th class="n">Debit</th><th class="n">Credit</th><th class="n">Closing</th></tr></thead><tbody>$rows</tbody></table></div>
+    $add
     """)
+}
+
+fn add_account(p: Page, form: [(str, str)]) -> Done needs { sql.Db } fails { Problem } {
+    let kind = match field(form, "kind") {
+        "Asset" => ledger.Kind.Asset
+        "Liability" => ledger.Kind.Liability
+        "Equity" => ledger.Kind.Equity
+        "Income" => ledger.Kind.Income
+        "Expense" => ledger.Kind.Expense
+        _ => fail Problem { text: "choose a kind of account" }
+    }
+    let books = ok(try erp.accounting.open(p.s))?
+    ok(try books.add_account(p.s, ledger.Account { code: field(form, "code"), name: field(form, "name"), kind }))?
+    .Go { to: "/book" }
 }
 
 /// Does what a form asks, and returns the page to go to.
@@ -491,30 +540,32 @@ fn parts(form: [(str, str)]) -> Vec<erp.sales.Part> fails { Problem } {
     out
 }
 
-fn field(form: [(str, str)], key: str) -> str { (http.Form.get_cloned(form, key) ?? "").trim() }
+pub fn field(form: [(str, str)], key: str) -> str { (http.Form.get_cloned(form, key) ?? "").trim() }
 
-fn optional(form: [(str, str)], key: str) -> Option<str> {
+pub fn optional(form: [(str, str)], key: str) -> Option<str> {
     let x = field(form, key)
     if x.is_empty() { .None } else { .Some(x) }
 }
 
-fn number_of(s: str) -> i64 fails { Problem } { std.num.parse_i64(s) catch { _ => fail Problem { text: "'$s' is not a number" } } }
+pub fn number_of(s: str) -> i64 fails { Problem } { std.num.parse_i64(s) catch { _ => fail Problem { text: "'$s' is not a number" } } }
 
-fn day_of(s: str) -> std.time.Date fails { Problem } { std.time.parse_date(s) catch { _ => fail Problem { text: "write the date as 2026-12-31" } } }
+pub fn day_of(s: str) -> std.time.Date fails { Problem } { std.time.parse_date(s) catch { _ => fail Problem { text: "write the date as 2026-12-31" } } }
 
 /// The date where the database is.
-fn today() -> str needs { sql.Db } fails { Problem } { ok(try sql"SELECT to_char(current_date, 'YYYY-MM-DD')".scalar<str>())? }
+pub fn today() -> str needs { sql.Db } fails { Problem } { ok(try sql"SELECT to_char(current_date, 'YYYY-MM-DD')".scalar<str>())? }
 
 fn left(quantity: str, done: str) -> decimal.Decimal fails { Problem } { ok(try decimal_of(quantity, "it")?.checked_sub(decimal_of(done, "it")?))? }
 
-fn ticket(p: Page) -> html.Html { hidden("ticket", p.ticket) }
+/// Goes in every form. It works once, and only for the session that got it.
+pub fn ticket(p: Page) -> html.Html { hidden("ticket", p.ticket) }
 
-fn hidden(name: str, value: str) -> html.Html { html"<input type=\"hidden\" name=\"$name\" value=\"$value\">" }
+pub fn hidden(name: str, value: str) -> html.Html { html"<input type=\"hidden\" name=\"$name\" value=\"$value\">" }
 
-fn option(value: str, text: str, chosen: str) -> Choice { Choice { value: value.clone(), text: text.clone(), chosen: value == chosen } }
+/// `chosen` is the value that the `<select>` starts with.
+pub fn option(value: str, text: str, chosen: str) -> Choice { Choice { value: value.clone(), text: text.clone(), chosen: value == chosen } }
 
 /// An `<option>`. A `<select>` takes no other markup from a template.
-struct Choice { value: str, text: str, chosen: bool }
+pub struct Choice { value: str, text: str, chosen: bool }
 
 impl html.Render for Choice {
     fn render_into(c: Self, mut b: html.Interpolator) {
@@ -559,6 +610,7 @@ label { display: flex; flex-direction: column; font-size: .9rem; gap: .2rem; }
 .secret { font: 600 1.4rem/1.4 ui-monospace, monospace; }
 .roles { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1.5rem; }
 .roles dd { margin: 0; color: var(--soft); }
+.boxes { display: grid; gap: .3rem; margin-bottom: 1rem; }
 .sums { display: grid; grid-template-columns: auto auto; gap: .2rem 1.5rem; width: max-content; margin: 1rem 0 1rem auto; font-variant-numeric: tabular-nums; }
 .sums dd { margin: 0; text-align: right; }
 .state { font-weight: 600; }

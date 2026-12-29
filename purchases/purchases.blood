@@ -1,0 +1,352 @@
+/// Buying: an order to a supplier is received, billed and paid, all at once or in parts. Receiving puts the
+/// goods in [[erp.stock]] at the price of the order, against the account for what was received. The bill of
+/// the supplier moves that to what the company owes, with the tax.
+namespace erp.purchases
+
+pub enum Error {
+    Core { cause: erp.Error },
+    Books { cause: erp.accounting.Error },
+    Stock { cause: erp.stock.Error },
+    /// [[configure]] hasn't run for this company.
+    NotConfigured,
+    /// There is no such thing, such as `order 3`.
+    Missing { what: str },
+    /// `line` counts from 1.
+    BadLine { line: u64, reason: str },
+    /// What was asked doesn't go with the state of the document.
+    Refused { reason: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .Books { cause } => s.push("$cause")
+            .Stock { cause } => s.push("$cause")
+            .NotConfigured => s.push("choose the accounts for purchases first")
+            .Missing { what } => s.push("there is no $what")
+            .BadLine { line, reason } => s.push("line $line: $reason")
+            .Refused { reason } => s.push(reason)
+        }
+    }
+}
+
+pub const READ: str = "purchases.read"
+/// To write and cancel orders. Receiving needs `stock.move`, and sending goods back `stock.adjust`.
+pub const ORDER: str = "purchases.order"
+/// To record bills and take them back.
+pub const BILL: str = "purchases.bill"
+/// To record payments and take them back.
+pub const PAY: str = "purchases.pay"
+pub const SETTINGS: str = "purchases.settings"
+
+/// Chooses the accounts for what the company owes to suppliers and for the tax it paid them. It needs
+/// [[SETTINGS]].
+pub fn configure(books: erp.accounting.Accounting, s: erp.Session, payable: str, tax: str) needs { sql.Db } fails { Error } {
+    for code in [payable.clone(), tax.clone()] { if !books.has(code) { fail Error.Missing { what: "account '$code'" } } }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"INSERT INTO purchases_settings (company, payable, tax, places) VALUES (${s.company()}, $payable, $tax, ${books.places()}) ON CONFLICT (company) DO UPDATE SET payable = excluded.payable, tax = excluded.tax".exec())?
+        }
+    })?
+}
+
+pub struct Line {
+    /// The code of a product.
+    pub product: str,
+    pub quantity: decimal.Decimal,
+    /// What one unit costs, before tax, with up to 6 decimals.
+    pub price: decimal.Decimal,
+}
+
+@derive(Copy, sql.Row)
+struct ProductRow {
+    id: i64,
+    places: u8,
+    active: bool,
+}
+
+/// Saves an order and returns its number. An order that is wrong gets cancelled, not changed. It needs
+/// [[ORDER]].
+pub fn order(s: erp.Session, supplier: i64, date: std.time.Date, lines: Vec<Line>) -> i64 needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            if lines.is_empty() { fail Error.Refused { reason: "an order needs at least one line" } }
+            if !saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_contacts WHERE company = ${s.company()} AND id = $supplier AND supplier AND active)".scalar<bool>())? { fail Error.Missing { what: "active supplier $supplier" } }
+            let number = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM purchases_orders WHERE company = ${s.company()}".scalar<i64>())?
+            let id = saved(try sql"INSERT INTO purchases_orders (company, number, supplier, date) VALUES (${s.company()}, $number, $supplier, ${"$date"}) RETURNING id".scalar<i64>())?
+            for i in 0..lines.len() {
+                let l = lines.get_view(i) ?? continue
+                let line = i + 1
+                let row = saved(try sql"SELECT id, places, active FROM erp_products WHERE company = ${s.company()} AND code = ${l.product}".query_opt<ProductRow>())?
+                let .Some(p) = row else { fail Error.BadLine { line, reason: "there is no product '${l.product}'" } }
+                if !p.active { fail Error.BadLine { line, reason: "the product '${l.product}' is turned off" } }
+                if !l.quantity.is_positive() || !fits(l.quantity, p.places) { fail Error.BadLine { line, reason: "the quantity must be more than 0, with up to ${p.places} decimals" } }
+                if l.price.is_negative() || !fits(l.price, 6) { fail Error.BadLine { line, reason: "the price can't be negative or have more than 6 decimals" } }
+                let _ = saved(try sql"INSERT INTO purchases_lines (company, order_id, position, product, quantity, price) VALUES (${s.company()}, $id, $line, ${p.id}, ${"${l.quantity}"}, ${"${l.price}"})".exec())?
+            }
+            number
+        }
+    })?
+}
+
+/// Cancels an order that has nothing received. It needs [[ORDER]].
+pub fn cancel(s: erp.Session, order: i64) needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let o = open_order(s, order)?
+            if saved(try sql"SELECT EXISTS (SELECT 1 FROM purchases_lines WHERE order_id = $o AND received > 0)".scalar<bool>())? { fail Error.Refused { reason: "order $order has goods: send them back first" } }
+            let _ = saved(try sql"UPDATE purchases_orders SET cancelled = true WHERE id = $o".exec())?
+        }
+    })?
+}
+
+/// `line` counts from 1.
+@derive(Copy)
+pub struct Part { pub line: u64, pub quantity: decimal.Decimal }
+
+@derive(sql.Row)
+struct Due {
+    product: str,
+    left: str,
+    /// What all of the line costs up to this receipt, minus what it cost before.
+    cost: str,
+}
+
+/// Puts goods of an order in a warehouse, and returns the ids of the stock moves. The receipts of a line
+/// add up to its quantity times its price, rounded once. It needs `stock.move`.
+pub fn receive(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, date: std.time.Date, warehouse: str, parts: Vec<Part>) -> Vec<i64> needs { sql.Db } fails { Error } {
+    act(s, erp.stock.MOVE, |tx: u64| -> Vec<i64> {
+        provide { sql.InTx(tx) } {
+            let set = hold(s)?
+            let o = open_order(s, order)?
+            if parts.is_empty() { fail Error.Refused { reason: "say what arrived" } }
+            let moves: Vec<i64> = []
+            for p in parts {
+                let q = "${p.quantity}"
+                let row = saved(try sql"SELECT p.code AS product, l.quantity - l.received AS left, round((l.received + CAST($q AS NUMERIC)) * l.price, CAST(${set.places} AS INT)) - round(l.received * l.price, CAST(${set.places} AS INT)) AS cost FROM purchases_lines l JOIN erp_products p ON p.id = l.product WHERE l.order_id = $o AND l.position = ${p.line}".query_opt<Due>())?
+                let .Some(d) = row else { fail Error.BadLine { line: p.line, reason: "the order has no such line" } }
+                if p.quantity.gt(number(d.left)?) { fail Error.BadLine { line: p.line, reason: "only ${d.left} left" } }
+                let move_id = stocked(try erp.stock.receive(mut books, s, date, d.product, warehouse, p.quantity, number(d.cost)?))?
+                let _ = saved(try sql"UPDATE purchases_lines SET received = received + CAST($q AS NUMERIC) WHERE order_id = $o AND position = ${p.line}".exec())?
+                let _ = saved(try sql"INSERT INTO purchases_receipts (move, order_id, position) VALUES ($move_id, $o, ${p.line})".exec())?
+                moves.push(move_id)
+            }
+            moves
+        }
+    })?
+}
+
+@derive(Copy, sql.Row)
+struct ReceiptRow {
+    order_id: i64,
+    position: i64,
+    billed: bool,
+}
+
+/// Sends back what one stock move of [[receive]] brought, if no bill has it. It needs `stock.adjust`.
+pub fn send_back(mut books: erp.accounting.Accounting, s: erp.Session, receipt: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
+    act(s, erp.stock.ADJUST, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let row = saved(try sql"SELECT r.order_id, r.position, r.bill IS NOT NULL AS billed FROM purchases_receipts r JOIN purchases_orders o ON o.id = r.order_id WHERE r.move = $receipt AND o.company = ${s.company()}".query_opt<ReceiptRow>())?
+            let .Some(r) = row else { fail Error.Missing { what: "receipt $receipt" } }
+            if r.billed { fail Error.Refused { reason: "receipt $receipt is in a bill: take the bill back first" } }
+            let _ = stocked(try erp.stock.reverse(mut books, s, receipt, date))?
+            let _ = saved(try sql"UPDATE purchases_lines l SET received = l.received - m.quantity FROM erp_stock_moves m WHERE m.id = $receipt AND l.order_id = ${r.order_id} AND l.position = ${r.position}".exec())?
+        }
+    })?
+}
+
+/// Records the bill of a supplier for everything of an order that was received and not billed yet. Its net
+/// amount is what those receipts cost, and `tax` is what the paper says. `reference` is the number that
+/// the supplier gave it, which can't come twice. It returns our own number. It needs [[BILL]].
+pub fn bill(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, reference: str, date: std.time.Date, due: std.time.Date, tax: decimal.Decimal) -> i64
+    needs { sql.Db } fails { Error }
+{
+    if reference.is_empty() { fail Error.Refused { reason: "write the number of the supplier's bill" } }
+    if due < date { fail Error.Refused { reason: "a bill can't be due before its date" } }
+    act(s, BILL, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let set = hold(s)?
+            let o = open_order(s, order)?
+            let owed_tax = money(tax, set.places)?
+            if owed_tax.is_negative() { fail Error.Refused { reason: "the tax can't be negative" } }
+            let net = number(saved(try sql"SELECT coalesce(sum(m.value), 0) FROM purchases_receipts r JOIN erp_stock_moves m ON m.id = r.move WHERE r.order_id = $o AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move)".scalar<str>())?)?
+            if net.is_zero() { fail Error.Refused { reason: "order $order has nothing received to bill" } }
+            let total = net.checked_add(owed_tax) catch { _ => fail Error.Refused { reason: "the amounts are too large" } }
+            let received = stocked(try erp.stock.accounts(s))?.received
+            let number = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM purchases_bills WHERE company = ${s.company()}".scalar<i64>())?
+            let lines: Vec<ledger.Line> = [ledger.debit(received, net)]
+            if !owed_tax.is_zero() { lines.push(ledger.debit(set.tax, owed_tax)) }
+            lines.push(ledger.credit(set.payable, total))
+            let entry = posted(try books.post(s, date, "Supplier bill $reference", lines, .None, BILL))?
+            let made = try sql"INSERT INTO purchases_bills (company, number, order_id, supplier, reference, date, due, net, tax, total, entry) SELECT ${s.company()}, $number, id, supplier, $reference, ${"$date"}, ${"$due"}, ${"$net"}, ${"$owed_tax"}, ${"$total"}, $entry FROM purchases_orders WHERE id = $o RETURNING id".scalar<i64>()
+            if made is .Err(cause) && cause is .UniqueViolation { fail Error.Refused { reason: "this supplier already has a bill '$reference'" } }
+            let id = saved(move made)?
+            let _ = saved(try sql"UPDATE purchases_receipts r SET bill = $id WHERE r.order_id = $o AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move)".exec())?
+            number
+        }
+    })?
+}
+
+/// Takes a bill without payments back, so that its receipts can be billed again. It needs [[BILL]].
+pub fn void(mut books: erp.accounting.Accounting, s: erp.Session, bill: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
+    act(s, BILL, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let b = find_bill(s, bill)?
+            if b.voided { fail Error.Refused { reason: "bill $bill was already taken back" } }
+            if !number(b.paid)?.is_zero() { fail Error.Refused { reason: "bill $bill has payments: take them back first" } }
+            let entry = posted(try books.reverse(s, b.entry, date, "Supplier bill taken back", BILL))?
+            let _ = saved(try sql"UPDATE purchases_bills SET voided = $entry WHERE id = ${b.id}".exec())?
+            let _ = saved(try sql"UPDATE purchases_receipts SET bill = NULL WHERE bill = ${b.id}".exec())?
+        }
+    })?
+}
+
+/// Records money that went out of `account` for one bill, up to what it owes. It returns the id of the
+/// payment. It needs [[PAY]].
+pub fn pay(mut books: erp.accounting.Accounting, s: erp.Session, bill: i64, date: std.time.Date, amount: decimal.Decimal, account: str) -> i64 needs { sql.Db } fails { Error } {
+    act(s, PAY, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let set = hold(s)?
+            let b = find_bill(s, bill)?
+            if b.voided { fail Error.Refused { reason: "bill $bill was taken back" } }
+            if account == set.payable { fail Error.Refused { reason: "choose the account where the money was" } }
+            let paid = money(amount, set.places)?
+            if !paid.is_positive() { fail Error.Refused { reason: "a payment must be more than 0" } }
+            if paid.gt(number(b.owed)?) { fail Error.Refused { reason: "bill $bill owes only ${b.owed}" } }
+            let entry = posted(try books.post(s, date, "Payment of supplier bill $bill", [ledger.debit(set.payable, paid), ledger.credit(account, paid)], .None, PAY))?
+            saved(try sql"INSERT INTO purchases_payments (company, bill, date, amount, account, entry) VALUES (${s.company()}, ${b.id}, ${"$date"}, ${"$paid"}, $account, $entry) RETURNING id".scalar<i64>())?
+        }
+    })?
+}
+
+@derive(Copy, sql.Row)
+struct PaymentRow {
+    entry: u64,
+    undone: bool,
+}
+
+/// Takes a payment back. It needs [[PAY]].
+pub fn unpay(mut books: erp.accounting.Accounting, s: erp.Session, payment: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
+    act(s, PAY, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let row = saved(try sql"SELECT p.entry, (p.reverses IS NOT NULL OR EXISTS (SELECT 1 FROM purchases_payments r WHERE r.reverses = p.id)) AS undone FROM purchases_payments p WHERE p.company = ${s.company()} AND p.id = $payment".query_opt<PaymentRow>())?
+            let .Some(p) = row else { fail Error.Missing { what: "payment $payment" } }
+            if p.undone { fail Error.Refused { reason: "payment $payment was already taken back" } }
+            let entry = posted(try books.reverse(s, p.entry, date, "Supplier payment taken back", PAY))?
+            let _ = saved(try sql"INSERT INTO purchases_payments (company, bill, date, amount, account, reverses, entry) SELECT company, bill, ${"$date"}, -amount, account, id, $entry FROM purchases_payments WHERE id = $payment".exec())?
+        }
+    })?
+}
+
+@derive(sql.Row)
+pub struct Settings {
+    pub payable: str,
+    pub tax: str,
+    places: u8,
+}
+
+/// The accounts that [[configure]] chose, if it ran. It needs [[READ]].
+pub fn settings(s: erp.Session) -> Option<Settings> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT payable, tax, places FROM purchases_settings WHERE company = ${s.company()}".query_opt<Settings>())?
+}
+
+/// Also holds the row until the transaction ends, so that the purchases of a company go one after another.
+/// It comes before the rows that `erp.stock` and the book hold.
+fn hold(s: erp.Session) -> Settings needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT payable, tax, places FROM purchases_settings WHERE company = ${s.company()} FOR UPDATE".query_opt<Settings>())?
+    let .Some(x) = row else { fail Error.NotConfigured }
+    x
+}
+
+@derive(Copy, sql.Row)
+struct OrderId {
+    id: i64,
+    cancelled: bool,
+}
+
+fn open_order(s: erp.Session, order: i64) -> i64 needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT id, cancelled FROM purchases_orders WHERE company = ${s.company()} AND number = $order".query_opt<OrderId>())?
+    let .Some(o) = row else { fail Error.Missing { what: "order $order" } }
+    if o.cancelled { fail Error.Refused { reason: "order $order is cancelled" } }
+    o.id
+}
+
+@derive(sql.Row)
+struct BillRow {
+    id: i64,
+    entry: u64,
+    voided: bool,
+    paid: str,
+    owed: str,
+}
+
+fn find_bill(s: erp.Session, bill: i64) -> BillRow needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT b.id, b.entry, b.voided IS NOT NULL AS voided, p.paid, b.total - p.paid AS owed FROM purchases_bills b CROSS JOIN LATERAL (SELECT coalesce(sum(amount), 0) AS paid FROM purchases_payments WHERE bill = b.id) p WHERE b.company = ${s.company()} AND b.number = $bill".query_opt<BillRow>())?
+    let .Some(b) = row else { fail Error.Missing { what: "bill $bill" } }
+    b
+}
+
+fn fits(x: decimal.Decimal, places: u8) -> bool {
+    let exact: Option<decimal.Decimal> = try x.rescale_exact(places)
+    exact is .Some(_) && x.lt(decimal.Decimal.from_i64(1_000_000_000_000))
+}
+
+fn money(x: decimal.Decimal, places: u8) -> decimal.Decimal fails { Error } {
+    x.rescale_exact(places) catch { _ => fail Error.Refused { reason: "$x is not an amount of the book's currency" } }
+}
+
+fn number(s: str) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.parse(s) catch { _ => fail Error.Core { cause: .Database { cause: .Decode } } }
+}
+
+fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
+    if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
+}
+
+/// [[erp.Session.act]] with the errors of this module.
+@inline
+fn act<T>(s: erp.Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = admitted(try erp.begin_as(s, permission, false))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    let out = body(tx.id())?
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    out
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}
+
+fn posted<T>(move r: Result<T, erp.accounting.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Books { cause: move cause }
+    }
+}
+
+fn stocked<T>(move r: Result<T, erp.stock.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Stock { cause: move cause }
+    }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: .Database { cause } }
+    }
+}

@@ -1,0 +1,89 @@
+namespace erp.web
+
+/// What a module says about itself.
+pub struct About {
+    /// Lower case letters, digits and `_`. Its pages are under `/m/name`, its permissions should start with
+    /// `name.` and its tables with `name_`.
+    pub name: str,
+    pub links: Vec<Link>,
+    /// Each permission, and what it lets somebody do. They appear in the page where roles are edited.
+    pub permissions: Vec<(str, str)>,
+    /// Its tables, for [[erp.suite.migrate_module]]. After a release, only add steps at the end.
+    pub steps: Vec<str>,
+}
+
+/// A link in the header, for those who have the permission.
+pub struct Link { pub permission: str, pub path: str, pub name: str }
+
+/// The modules of a program. Each module is a layer over the one before: it adds itself in `all`, answers
+/// for its own name, and passes the rest on. [[NoModules]] goes first.
+///
+/// A page at `/m/name/a/b` gets `["a", "b"]` in `at`. A form posts to the path of its page and one more
+/// part, which arrives as `action`. If [[act]] fails, the same page shows again, with the reason above it
+/// and what was written in `form`.
+///
+/// Everybody who is signed in can ask for any path, so a module checks the permission of each page and
+/// each action. The functions of the other packages do that by themselves.
+pub service Modules {
+    fn all() -> Vec<About>
+    fn show(module: str, p: Page, at: Vec<str>, form: Vec<(str, str)>) -> (str, html.Html) fails { Problem }
+    fn act(module: str, p: Page, at: Vec<str>, action: str, form: Vec<(str, str)>) -> Done fails { Problem }
+}
+
+pub layer NoModules: Modules {
+    fn all() -> Vec<About> { [] }
+    fn show(module: str, _p: Page, _at: Vec<str>, _form: Vec<(str, str)>) -> (str, html.Html) fails { Problem } { fail none(module) }
+    fn act(module: str, _p: Page, _at: Vec<str>, _action: str, _form: Vec<(str, str)>) -> Done fails { Problem } { fail none(module) }
+}
+
+fn none(module: str) -> Problem { Problem { text: "there is no module '$module'" } }
+
+/// The permissions of the packages that every program has.
+const OWN: [(str, str); 19] = [
+    ("sales.read", "see orders and invoices"), ("sales.order", "write, confirm and cancel orders"), ("sales.invoice", "invoice"),
+    ("sales.credit", "take invoices back"), ("sales.collect", "record payments"), ("sales.settings", "choose taxes and accounts for sales"),
+    ("contacts.read", "see contacts"), ("contacts.edit", "add and change contacts"), ("stock.read", "see products and stock"),
+    ("stock.move", "receive, deliver and transfer goods"), ("stock.adjust", "count stock and take moves back"), ("stock.settings", "add products and warehouses"),
+    ("accounting.read", "see the book"), ("accounting.post", "post entries by hand"), ("accounting.reverse", "reverse entries"),
+    ("accounting.close", "close a year"), ("accounting.settings", "add accounts and lock months"), ("erp.history", "see who changed what"),
+    ("erp.admin", "manage users and roles, and so everything. It counts only in a role for all companies"),
+]
+
+fn roles(p: Page) -> (str, html.Html) needs { Modules, sql.Db } fails { Problem } {
+    let known: Vec<(str, str)> = []
+    for x in OWN { known.push((x.0.clone(), x.1.clone())) }
+    for m in Modules.all() { for x in m.permissions { known.push((x.0.clone(), x.1.clone())) } }
+    let cards: Vec<html.Html> = []
+    for r in ok(try p.s.roles())? {
+        if r.permissions == "*" { continue }
+        cards.push(role_form(p, r.name, ", ${r.permissions},", known))
+    }
+    cards.push(role_form(p, "", "", known))
+    ("Roles", html"<p>The Administrator role allows everything, and is not here.</p>$cards")
+}
+
+fn role_form(p: Page, name: str, has: str, known: Vec<(str, str)>) -> html.Html {
+    let boxes: Vec<html.Html> = []
+    let others = has.clone()
+    for x in known {
+        let on = has.contains(" ${x.0},")
+        boxes.push(html"<label class=\"check\"><input type=\"checkbox\" name=\"may\" value=\"${x.0}\" ${html.flag("checked", on)}> ${x.0}: ${x.1}</label>")
+        others = others.replace(" ${x.0},", "")
+    }
+    // A permission of a module that this program doesn't have stays as it is.
+    for x in others.split(",") { if !x.trim().is_empty() { boxes.push(hidden("may", x.trim())) } }
+    let title = if name.is_empty() { html"<h2>New role</h2><div class=\"fields\"><label>Name<input name=\"name\" required></label></div>" } else { html"<h2>$name</h2>${hidden("name", name)}" }
+    html"<form class=\"card\" method=\"post\" action=\"/roles/save\">${ticket(p)}$title<div class=\"boxes\">$boxes</div><button>Save role</button></form>"
+}
+
+fn save_role(p: Page, form: [(str, str)]) -> Done needs { sql.Db } fails { Problem } {
+    let may: Vec<str> = []
+    for (key, value) in form { if key == "may" { may.push(value.clone()) } }
+    let name = field(form, "name")
+    if name.is_empty() { fail Problem { text: "a role needs a name" } }
+    for r in ok(try p.s.roles())? {
+        if r.name == name && r.permissions == "*" { fail Problem { text: "the role '$name' can't change" } }
+    }
+    ok(try p.s.set_role(name, may))?
+    .Go { to: "/roles" }
+}

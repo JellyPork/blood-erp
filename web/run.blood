@@ -1,58 +1,56 @@
-/// The ERP in a browser.
+namespace erp.web
+
+/// The database that the first argument of the program names.
+pub fn database() -> sql.pg.PoolConfig needs { std.sys.Env } fails { Problem } {
+    let args = std.os.args()
+    let what = if args.len() > 1 { args[1].clone() } else { "" }
+    if !(what == "setup" && args.len() == 7 || what == "password" && args.len() == 3 || what == "serve" && (args.len() == 3 || args.len() == 4)) {
+        fail Problem { text: "usage: URL setup COMPANY LOGIN NAME CURRENCY TAX | URL password LOGIN | URL serve PORT [ORIGIN]" }
+    }
+    sql.pg.PoolConfig.from_pg(ok(try pg.Config.from_url(args[0]))?)
+}
+
+/// The whole program, except for its choice of modules. `app/main.blood` shows how to call it.
 ///
-/// - `web URL setup COMPANY LOGIN NAME CURRENCY TAX` prepares an empty database.
-/// - `web URL password LOGIN` gives somebody a temporary password.
-/// - `web URL serve PORT [ORIGIN]` serves it. ORIGIN is where people open it, such as
+/// - `URL setup COMPANY LOGIN NAME CURRENCY TAX` prepares an empty database.
+/// - `URL password LOGIN` gives somebody a temporary password.
+/// - `URL serve PORT [ORIGIN]` serves it. ORIGIN is where people open it, such as
 ///   `https://erp.example.com`, if a proxy with HTTPS stands in front.
 ///
 /// It only listens on this machine, and it speaks plain HTTP, so other machines need that proxy.
-namespace erp.web
-
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        try {
-            let args = std.os.args()
-            let what = if args.len() > 1 { args[1].clone() } else { "" }
-            if !(what == "setup" && args.len() == 7 || what == "password" && args.len() == 3 || what == "serve" && (args.len() == 3 || args.len() == 4)) {
-                fail Problem { text: "usage: web URL setup COMPANY LOGIN NAME CURRENCY TAX | web URL password LOGIN | web URL serve PORT [ORIGIN]" }
-            }
-            provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(ok(try pg.Config.from_url(args[0]))?)) } {
-                if what == "setup" { prepare(args)? } else { ok(try erp.suite.migrate())? }
-                if what == "serve" { serve(args)? } else {
-                    let login = if what == "setup" { args[3].clone() } else { args[2].clone() }
-                    let made = ok(try erp.signin.reset_unchecked(login))?
-                    std.sys.Stdio.write_out("temporary password of $login: $made\n") catch { _ => fail Problem { text: "can't print the password" } }
-                }
-            }
-            0
-        } catch {
-            Problem { text } => {
-                std.sys.Stdio.eprintln(text)
-                1
-            }
-            e => {
-                std.sys.Stdio.eprintln("can't open the database: $e")
-                1
-            }
-        }
+pub fn run() needs { Modules, sql.Db, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let args = std.os.args()
+    ok(try erp.suite.migrate())?
+    let names: Vec<str> = []
+    for m in Modules.all() {
+        if names.contains(m.name) { fail Problem { text: "there are two modules called '${m.name}'" } }
+        names.push(m.name.clone())
+        ok(try erp.suite.migrate_module(m.name, m.steps))?
     }
+    if args[1] == "serve" { return serve(args)? }
+    if args[1] == "setup" { prepare(args)? }
+    let login = if args[1] == "setup" { args[3].clone() } else { args[2].clone() }
+    let made = ok(try erp.signin.reset_unchecked(login))?
+    std.sys.Stdio.write_out("temporary password of $login: $made\n") catch { _ => fail Problem { text: "can't print the password" } }
 }
 
-fn serve(args: Vec<str>) needs { sql.Db, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+fn serve(args: Vec<str>) needs { Modules, sql.Db, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
     let port = std.num.parse_u16(args[2]) catch { _ => fail Problem { text: "'${args[2]}' is not a port" } }
     let origin = if args.len() == 4 { args[3].clone() } else { "http://127.0.0.1:$port" }
     if args.len() == 4 && (!origin.starts_with("https://") || origin.ends_with("/")) { fail Problem { text: "the origin must look like https://erp.example.com" } }
     let secret = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "no random numbers" } }
     provide { Pages(origin, move secret) } {
         std.sys.Stdio.eprintln(origin)
-        http.serve(port) catch { _ => fail Problem { text: "can't serve on port $port" } }
+        http.serve(port) catch {
+            std.sys.IoError { .. } => fail Problem { text: "can't serve on port $port" }
+            e => fail Problem { text: "the paths of the pages are wrong: ${std.text.show(e)}" }
+        }
     }
 }
 
 /// The first company, with the accounts that sales and stock need, a tax, a warehouse and some roles.
 fn prepare(args: Vec<str>) needs { sql.Db } fails { Problem } {
     let rate = decimal_of(args[6], "the tax")?
-    ok(try erp.suite.migrate())?
     let s = ok(try erp.setup(args[2], args[3], args[4]))?
     let books = ok(try erp.accounting.create(s, args[5]))?
     for (code, name, kind) in [
@@ -78,13 +76,14 @@ fn prepare(args: Vec<str>) needs { sql.Db } fails { Problem } {
 /// Why a page can't do what was asked, for the person who reads it.
 pub struct Problem { pub text: str }
 
-fn ok<T, E: std.Show>(move r: Result<T, E>) -> T fails { Problem } {
+pub fn ok<T, E: std.Show>(move r: Result<T, E>) -> T fails { Problem } {
     match move r {
         .Ok(x) => x
         .Err(e) => fail Problem { text: "$e" }
     }
 }
 
-fn decimal_of(s: str, what: str) -> decimal.Decimal fails { Problem } {
+/// `what` is how the message names it.
+pub fn decimal_of(s: str, what: str) -> decimal.Decimal fails { Problem } {
     decimal.Decimal.parse(s.trim()) catch { _ => fail Problem { text: "$what must be a number, such as 1250.50" } }
 }

@@ -1,0 +1,93 @@
+namespace erp.purchases
+
+@derive(sql.Row)
+pub struct Order {
+    pub number: i64,
+    pub supplier: str,
+    pub date: str,
+    pub cancelled: bool,
+    /// Whether something is left to receive, or was received and has no bill.
+    pub to_receive: bool,
+    pub to_bill: bool,
+}
+
+/// The last orders, newest first, or only the one with this number. It needs [[READ]].
+pub fn orders(s: erp.Session, number: Option<i64> = .None, limit: u32 = 100) -> Vec<Order> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT o.number, c.name AS supplier, to_char(o.date, 'YYYY-MM-DD') AS date, o.cancelled, NOT o.cancelled AND EXISTS (SELECT 1 FROM purchases_lines l WHERE l.order_id = o.id AND l.received < l.quantity) AS to_receive, EXISTS (SELECT 1 FROM purchases_receipts r WHERE r.order_id = o.id AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move)) AS to_bill FROM purchases_orders o JOIN erp_contacts c ON c.id = o.supplier WHERE o.company = ${s.company()} AND (CAST($number AS BIGINT) IS NULL OR o.number = $number) ORDER BY o.number DESC LIMIT $limit".query_as<Order>())?
+}
+
+@derive(sql.Row)
+pub struct OrderLine {
+    pub position: i64,
+    pub product: str,
+    pub name: str,
+    pub quantity: str,
+    pub price: str,
+    pub received: str,
+    pub left: str,
+}
+
+/// The lines of an order. It needs [[READ]].
+pub fn lines(s: erp.Session, order: i64) -> Vec<OrderLine> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT l.position, p.code AS product, p.name, l.quantity, l.price, l.received, l.quantity - l.received AS left FROM purchases_lines l JOIN purchases_orders o ON o.id = l.order_id JOIN erp_products p ON p.id = l.product WHERE o.company = ${s.company()} AND o.number = $order ORDER BY l.position".query_as<OrderLine>())?
+}
+
+@derive(sql.Row)
+pub struct Receipt {
+    /// The stock move, for [[send_back]].
+    pub id: i64,
+    pub product: str,
+    pub date: str,
+    pub quantity: str,
+    pub value: str,
+    pub returned: bool,
+    /// The number of our bill that has it.
+    pub bill: Option<i64>,
+}
+
+/// What was received of an order. It needs [[READ]].
+pub fn receipts(s: erp.Session, order: i64) -> Vec<Receipt> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT m.id, p.code AS product, to_char(m.date, 'YYYY-MM-DD') AS date, m.quantity, m.value, EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = m.id) AS returned, b.number AS bill FROM purchases_receipts r JOIN purchases_orders o ON o.id = r.order_id JOIN erp_stock_moves m ON m.id = r.move JOIN erp_products p ON p.id = m.product LEFT JOIN purchases_bills b ON b.id = r.bill WHERE o.company = ${s.company()} AND o.number = $order ORDER BY m.id".query_as<Receipt>())?
+}
+
+@derive(sql.Row)
+pub struct Bill {
+    pub number: i64,
+    pub order: i64,
+    pub supplier: str,
+    pub reference: str,
+    pub date: str,
+    pub due: str,
+    pub net: str,
+    pub tax: str,
+    pub total: str,
+    pub paid: str,
+    /// 0 if it was taken back.
+    pub owed: str,
+    pub voided: bool,
+}
+
+/// The last bills, newest first, or only those of one order or with one number. It needs [[READ]].
+pub fn bills(s: erp.Session, order: Option<i64> = .None, number: Option<i64> = .None, limit: u32 = 100) -> Vec<Bill> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT b.number, o.number AS order, c.name AS supplier, b.reference, to_char(b.date, 'YYYY-MM-DD') AS date, to_char(b.due, 'YYYY-MM-DD') AS due, b.net, b.tax, b.total, p.paid, CASE WHEN b.voided IS NULL THEN b.total - p.paid ELSE 0 END AS owed, b.voided IS NOT NULL AS voided FROM purchases_bills b JOIN purchases_orders o ON o.id = b.order_id JOIN erp_contacts c ON c.id = b.supplier CROSS JOIN LATERAL (SELECT coalesce(sum(amount), 0) AS paid FROM purchases_payments WHERE bill = b.id) p WHERE b.company = ${s.company()} AND (CAST($order AS BIGINT) IS NULL OR o.number = $order) AND (CAST($number AS BIGINT) IS NULL OR b.number = $number) ORDER BY b.number DESC LIMIT $limit".query_as<Bill>())?
+}
+
+@derive(sql.Row)
+pub struct Payment {
+    pub id: i64,
+    pub date: str,
+    /// Negative if it takes another one back.
+    pub amount: str,
+    pub account: str,
+    pub undone: bool,
+}
+
+/// The payments of a bill. It needs [[READ]].
+pub fn payments(s: erp.Session, bill: i64) -> Vec<Payment> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT p.id, to_char(p.date, 'YYYY-MM-DD') AS date, p.amount, p.account, (p.reverses IS NOT NULL OR EXISTS (SELECT 1 FROM purchases_payments r WHERE r.reverses = p.id)) AS undone FROM purchases_payments p JOIN purchases_bills b ON b.id = p.bill WHERE b.company = ${s.company()} AND b.number = $bill ORDER BY p.id".query_as<Payment>())?
+}

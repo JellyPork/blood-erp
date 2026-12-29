@@ -1,5 +1,5 @@
 Workspace {
-    members: ["ledger", "db", "core", "accounting", "contacts", "stock", "sales", "signin", "suite", "web", "live", "trial", "example", "bench"]
+    members: ["ledger", "db", "core", "accounting", "contacts", "stock", "sales", "signin", "suite", "web", "purchases", "app", "live", "trial", "example", "bench"]
     toolchain: "0.0.26"
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

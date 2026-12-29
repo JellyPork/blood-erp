@@ -77,6 +77,14 @@ pub fn configure(books: erp.accounting.Accounting, s: erp.Session, a: Accounts) 
     })?
 }
 
+/// The accounts that [[configure]] chose, for a module that posts to them too. It needs no permission:
+/// they are only codes.
+pub fn accounts(s: erp.Session) -> Accounts needs { sql.Db } fails { Error } {
+    let a = saved(try sql"SELECT stock_account AS stock, received_account AS received, cost_account AS cost, adjustment_account AS adjustment FROM erp_stock_settings WHERE company = ${s.company()}".query_opt<Accounts>())?
+    let .Some(a) = a else { fail Error.NotConfigured }
+    a
+}
+
 pub struct Product {
     pub code: str,
     pub name: str,

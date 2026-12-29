@@ -1,8 +1,8 @@
-/// `erp.web`: the ERP in a browser, for one user on this machine.
+/// `erp.web`: the pages of the ERP, for a program that chooses its modules.
 Package {
     name: "erp.web"
     version: "0.1.0"
-    entry: "erp.web.main"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
         Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }

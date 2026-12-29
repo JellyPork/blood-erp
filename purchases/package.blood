@@ -1,0 +1,18 @@
+/// `erp.purchases`: orders to suppliers, their bills and payments. It is a module like one that anybody
+/// could write: nothing else in this repository knows about it, except the program in `app/`.
+Package {
+    name: "erp.purchases"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
+        Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }
+        Dep { name: "erp.contacts", source: .Path { path: "../contacts" }, caps: [.Clock] }
+        Dep { name: "erp.stock", source: .Path { path: "../stock" }, caps: [.Clock] }
+        Dep { name: "erp.web", source: .Path { path: "../web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "decimal", source: .Blood, caps: [] }
+        Dep { name: "html", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

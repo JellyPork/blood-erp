@@ -1,0 +1,101 @@
+namespace trial
+
+fn step(move r: Result<u64, erp.suite.ModuleError>) -> str { match move r { .Ok(n) => "$n", .Err(e) => "$e" } }
+
+fn modules(mut r: Results) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let one = "CREATE TABLE toy_a (x BIGINT);"
+    let two = "CREATE TABLE toy_b (x BIGINT); INSERT INTO toy_b VALUES (1);"
+    same(mut r, "module steps", "${step(try erp.suite.migrate_module("toy", [one.clone()]))} ${step(try erp.suite.migrate_module("toy", [one.clone(), two.clone()]))} ${step(try erp.suite.migrate_module("toy", [one.clone(), two.clone()]))}", "1 1 0")?
+    same(mut r, "a changed step", step(try erp.suite.migrate_module("toy", [two.clone(), two.clone()])), "step 1 of the module 'toy' changed after it ran")?
+    let bad = step(try erp.suite.migrate_module("toy", [one.clone(), two.clone(), "CREATE TABLE toy_c (x BIGINT); SELECT 1 / 0;"]))
+    same(mut r, "a step that fails", "${bad.starts_with("step 3 of the module 'toy' failed: ")}", "true")?
+    same(mut r, "leaves nothing", "${sql"SELECT to_regclass('toy_c') IS NULL AND (SELECT count(*) = 2 FROM erp_module_steps WHERE module = 'toy')".scalar<bool>()?}", "true")?
+    same(mut r, "another module counts its own", step(try erp.suite.migrate_module("toy2", ["SELECT 1;"])), "1")?
+    for name in ["", "Toy", "1toy", "x'); DROP TABLE toy_a; --"] {
+        same(mut r, "name '$name'", step(try erp.suite.migrate_module(name, [])), "'$name' is not a name for a module")?
+    }
+}
+
+fn bought<T>(move r: Result<T, erp.purchases.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn nails(quantity: str, price: str) -> Vec<erp.purchases.Line> { [erp.purchases.Line { product: "NAIL", quantity: dec(quantity), price: dec(price) }] }
+
+fn some(line: u64, quantity: str) -> Vec<erp.purchases.Part> { [erp.purchases.Part { line, quantity: dec(quantity) }] }
+
+/// Balances of stock, goods received, tax paid, owed to suppliers and bank.
+fn supplier_balances(mut books: erp.accounting.Accounting, s: erp.Session) -> str needs { sql.Db } fails { erp.accounting.Error } {
+    let out = ""
+    for code in ["115", "201", "118", "202", "102"] { out.push("${books.read(s)?.balance(code, on(12, 31)) ?? dec("-1")} ") }
+    out
+}
+
+fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
+    fails { erp.Error, erp.accounting.Error, erp.stock.Error, erp.contacts.Error, erp.purchases.Error, erp.suite.ModuleError, std.sys.IoError }
+{
+    erp.suite.migrate_module("purchases", [erp.purchases.SCHEMA])?
+    let (s, books) = company(ana, "Buyer")?
+    for (code, kind) in [("102", ledger.Kind.Asset), ("118", ledger.Kind.Asset), ("202", ledger.Kind.Liability)] {
+        books.add_account(s, ledger.Account { code: code.clone(), name: code.clone(), kind })?
+    }
+    erp.stock.add_product(s, erp.stock.Product { code: "NAIL", name: "Nail", unit: "piece" })?
+    let supplier = erp.contacts.add(s, erp.contacts.Contact { name: "Acme", supplier: true })?
+    let customer = erp.contacts.add(s, erp.contacts.Contact { name: "López", customer: true })?
+    same(mut r, "purchases not set up", bought(try erp.purchases.order(s, supplier, on(1, 1), nails("3", "1"))), "choose the accounts for purchases first")?
+    same(mut r, "an account that is not there", bought(try erp.purchases.configure(books, s, "999", "118")), "there is no account '999'")?
+    erp.purchases.configure(books, s, "202", "118")?
+    same(mut r, "buy from a customer", bought(try erp.purchases.order(s, customer, on(1, 1), nails("3", "1"))), "there is no active supplier $customer")?
+    same(mut r, "half a nail to buy", bought(try erp.purchases.order(s, supplier, on(1, 1), nails("0.5", "1"))), "line 1: the quantity must be more than 0, with up to 0 decimals")?
+
+    // 3 at 33.335 are 100.01 in all: 33.34, then 33.33, then 33.34.
+    let n = erp.purchases.order(s, supplier, on(1, 1), nails("3", "33.335"))?
+    let first = erp.purchases.receive(mut books, s, n, on(1, 2), "A", some(1, "1"))?[0]
+    same(mut r, "receive too many", bought(try erp.purchases.receive(mut books, s, n, on(1, 2), "A", some(1, "3"))), "line 1: only 2 left")?
+    same(mut r, "cancel one with goods", bought(try erp.purchases.cancel(s, n)), "order $n has goods: send them back first")?
+    same(mut r, "one of three", supplier_balances(mut books, s)?, "33.34 -33.34 0.00 0.00 0.00 ")?
+    let b = erp.purchases.bill(mut books, s, n, "F-1", on(1, 3), on(2, 3), dec("5.33"))?
+    same(mut r, "billed", supplier_balances(mut books, s)?, "33.34 0.00 5.33 -38.67 0.00 ")?
+    same(mut r, "nothing more to bill", bought(try erp.purchases.bill(mut books, s, n, "F-2", on(1, 3), on(2, 3), dec("0"))), "order $n has nothing received to bill")?
+    same(mut r, "send back a billed one", bought(try erp.purchases.send_back(mut books, s, first, on(1, 4))), "receipt $first is in a bill: take the bill back first")?
+    erp.purchases.receive(mut books, s, n, on(1, 5), "A", some(1, "1"))?
+    erp.purchases.receive(mut books, s, n, on(1, 5), "A", some(1, "1"))?
+    same(mut r, "the whole costs what it should", supplier_balances(mut books, s)?, "100.01 -66.67 5.33 -38.67 0.00 ")?
+    same(mut r, "the same paper twice", bought(try erp.purchases.bill(mut books, s, n, "F-1", on(1, 5), on(2, 5), dec("0"))), "this supplier already has a bill 'F-1'")?
+    same(mut r, "which posts nothing", supplier_balances(mut books, s)?, "100.01 -66.67 5.33 -38.67 0.00 ")?
+
+    same(mut r, "pay a supplier too much", bought(try erp.purchases.pay(mut books, s, b, on(1, 6), dec("38.68"), "102")), "bill $b owes only 38.67")?
+    let paid = erp.purchases.pay(mut books, s, b, on(1, 6), dec("38.67"), "102")?
+    same(mut r, "paid", supplier_balances(mut books, s)?, "100.01 -66.67 5.33 0.00 -38.67 ")?
+    same(mut r, "void a paid one", bought(try erp.purchases.void(mut books, s, b, on(1, 7))), "bill $b has payments: take them back first")?
+    erp.purchases.unpay(mut books, s, paid, on(1, 7))?
+    same(mut r, "unpay it twice", bought(try erp.purchases.unpay(mut books, s, paid, on(1, 7))), "payment $paid was already taken back")?
+    erp.purchases.void(mut books, s, b, on(1, 7))?
+    same(mut r, "void it twice", bought(try erp.purchases.void(mut books, s, b, on(1, 7))), "bill $b was already taken back")?
+    same(mut r, "pay a void one", bought(try erp.purchases.pay(mut books, s, b, on(1, 7), dec("1"), "102")), "bill $b was taken back")?
+    erp.purchases.send_back(mut books, s, first, on(1, 8))?
+    same(mut r, "sent back", supplier_balances(mut books, s)?, "66.67 -66.67 0.00 0.00 0.00 ")?
+    let all = erp.purchases.bill(mut books, s, n, "F-1", on(1, 9), on(1, 9), dec("10.67"))?
+    same(mut r, "bill the rest with the same number", "${erp.purchases.bills(s, .None, .Some(all))?[0].total} ${supplier_balances(mut books, s)?}", "77.34 66.67 0.00 10.67 -77.34 0.00 ")?
+    same(mut r, "lists", "${erp.purchases.orders(s)?[0].to_receive} ${erp.purchases.orders(s)?[0].to_bill} ${erp.purchases.lines(s, n)?[0].left} ${erp.purchases.receipts(s, n)?.len()} ${erp.purchases.payments(s, b)?.len()}", "true false 1 3 2")?
+
+    // Who may do what, and other companies.
+    ana.set_role("Buyer", ["purchases.read", "purchases.order"])?
+    ana.add_user("gil", "Gil")?
+    ana.grant("gil", "Buyer", .Some("Buyer"))?
+    let gil = erp.enter("gil", "Buyer")?
+    let empty = erp.purchases.order(gil, supplier, on(2, 1), nails("1", "1"))?
+    same(mut r, "buyer cancels", bought(try erp.purchases.cancel(gil, empty)), "ok")?
+    same(mut r, "receive a cancelled one", bought(try erp.purchases.receive(mut books, s, empty, on(2, 1), "A", some(1, "1"))), "order $empty is cancelled")?
+    same(mut r, "buyer receives", bought(try erp.purchases.receive(mut books, gil, n, on(2, 1), "A", some(1, "1"))), "you need the permission 'stock.move'")?
+    same(mut r, "buyer bills", bought(try erp.purchases.bill(mut books, gil, n, "F-9", on(2, 1), on(2, 1), dec("0"))), "you need the permission 'purchases.bill'")?
+    same(mut r, "buyer pays", bought(try erp.purchases.pay(mut books, gil, all, on(2, 1), dec("1"), "102")), "you need the permission 'purchases.pay'")?
+    same(mut r, "buyer chooses accounts", bought(try erp.purchases.configure(books, gil, "202", "118")), "you need the permission 'purchases.settings'")?
+    let west = erp.enter("ana", "West")?
+    let west_books = erp.accounting.open(west)?
+    erp.purchases.configure(west_books, west, "201", "115")?
+    same(mut r, "order elsewhere", bought(try erp.purchases.receive(mut west_books, west, n, on(2, 1), "A", some(1, "1"))), "there is no order $n")?
+    same(mut r, "bill elsewhere", bought(try erp.purchases.pay(mut west_books, west, all, on(2, 1), dec("1"), "102")), "there is no bill $all")?
+    same(mut r, "payment elsewhere", bought(try erp.purchases.unpay(mut west_books, west, paid, on(2, 1))), "there is no payment $paid")?
+    same(mut r, "receipt elsewhere", bought(try erp.purchases.send_back(mut west_books, west, first, on(2, 1))), "there is no receipt $first")?
+    same(mut r, "supplier elsewhere", bought(try erp.purchases.order(west, supplier, on(2, 1), nails("1", "1"))), "there is no active supplier $supplier")?
+    same(mut r, "nothing to see elsewhere", "${erp.purchases.orders(west)?.len()} ${erp.purchases.bills(west)?.len()} ${erp.purchases.lines(west, n)?.len()} ${erp.purchases.receipts(west, n)?.len()} ${erp.purchases.payments(west, b)?.len()}", "0 0 0 0 0")?
+}

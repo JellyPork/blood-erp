@@ -1,0 +1,91 @@
+namespace erp.purchases
+
+/// The first step of this module.
+pub const SCHEMA: str = r#"
+CREATE TABLE purchases_settings (
+    company BIGINT PRIMARY KEY REFERENCES erp_companies,
+    payable TEXT NOT NULL,
+    tax TEXT NOT NULL,
+    places BIGINT NOT NULL
+);
+
+CREATE TABLE purchases_orders (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    number BIGINT NOT NULL,
+    supplier BIGINT NOT NULL,
+    date DATE NOT NULL,
+    cancelled BOOLEAN NOT NULL DEFAULT false,
+    UNIQUE (company, number),
+    UNIQUE (company, id),
+    FOREIGN KEY (company, supplier) REFERENCES erp_contacts (company, id)
+);
+
+CREATE TABLE purchases_lines (
+    company BIGINT NOT NULL,
+    order_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    product BIGINT NOT NULL,
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
+    price NUMERIC NOT NULL CHECK (price >= 0),
+    received NUMERIC NOT NULL DEFAULT 0 CHECK (received BETWEEN 0 AND quantity),
+    PRIMARY KEY (order_id, position),
+    FOREIGN KEY (company, order_id) REFERENCES purchases_orders (company, id),
+    FOREIGN KEY (company, product) REFERENCES erp_products (company, id)
+);
+
+CREATE TABLE purchases_bills (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL,
+    number BIGINT NOT NULL,
+    order_id BIGINT NOT NULL,
+    supplier BIGINT NOT NULL,
+    reference TEXT NOT NULL CHECK (reference <> ''),
+    date DATE NOT NULL,
+    due DATE NOT NULL CHECK (due >= date),
+    net NUMERIC NOT NULL CHECK (net >= 0),
+    tax NUMERIC NOT NULL CHECK (tax >= 0),
+    total NUMERIC NOT NULL CHECK (total > 0 AND total = net + tax),
+    entry BIGINT NOT NULL,
+    -- The entry that took the bill back.
+    voided BIGINT,
+    UNIQUE (company, number),
+    UNIQUE (company, id),
+    FOREIGN KEY (company, order_id) REFERENCES purchases_orders (company, id)
+);
+
+-- The same paper of a supplier counts once.
+CREATE UNIQUE INDEX purchases_bills_reference ON purchases_bills (company, supplier, reference) WHERE voided IS NULL;
+
+CREATE TABLE purchases_receipts (
+    move BIGINT PRIMARY KEY REFERENCES erp_stock_moves,
+    order_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    bill BIGINT REFERENCES purchases_bills,
+    FOREIGN KEY (order_id, position) REFERENCES purchases_lines (order_id, position)
+);
+CREATE INDEX purchases_receipts_order ON purchases_receipts (order_id);
+
+CREATE TABLE purchases_payments (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL,
+    bill BIGINT NOT NULL,
+    date DATE NOT NULL,
+    -- Negative in the row that takes a payment back.
+    amount NUMERIC NOT NULL CHECK (amount <> 0),
+    account TEXT NOT NULL,
+    reverses BIGINT UNIQUE REFERENCES purchases_payments,
+    entry BIGINT NOT NULL,
+    CHECK ((amount < 0) = (reverses IS NOT NULL)),
+    FOREIGN KEY (company, bill) REFERENCES purchases_bills (company, id)
+);
+CREATE INDEX purchases_payments_bill ON purchases_payments (bill);
+
+SELECT erp_freeze('purchases_payments');
+SELECT erp_track('purchases_settings');
+SELECT erp_track('purchases_orders');
+SELECT erp_track('purchases_lines');
+SELECT erp_track('purchases_bills');
+SELECT erp_track('purchases_receipts');
+SELECT erp_track('purchases_payments');
+"#

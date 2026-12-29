@@ -10,7 +10,7 @@ bin=$(mktemp -d)
 pid=
 drop() { "$psql" -q "$server/postgres?sslmode=disable" -c "DROP DATABASE IF EXISTS erp_web_trial WITH (FORCE)" 2>/dev/null; }
 trap '[ -z "$pid" ] || kill "$pid"; drop; rm -r "$bin"' EXIT
-blood build erp.web.main -o "$bin/web"
+blood build erp.app.main -o "$bin/web"
 drop
 "$psql" -q "$server/postgres?sslmode=disable" -c "CREATE DATABASE erp_web_trial"
 url="$server/erp_web_trial?sslmode=disable"
@@ -94,6 +94,30 @@ is "no such page" "$(curl -o /dev/null -w '%{http_code}' "$site/nothing")" 404
 has "book" /book "Cost of sales"
 is "style" "$(curl -o /dev/null -w '%{http_code} %{content_type}' "$site/style.css")" "200 text/css; charset=utf-8"
 
+# Purchases, a module: its tables, link, permissions and pages.
+has "its link" / 'href="/m/purchases"'
+is "set up later" "$(code "$site/m/purchases")" 200
+send /book /book/account code=118 "name=Tax paid" kind=Asset >/dev/null
+is "add an account" "$(send /book /book/account code=202 "name=Supplier bills" kind=Liability)" "303 /book"
+is "a false account" "$(send /m/purchases/settings /m/purchases/settings/save payable=999 tax=118)" "422 "
+is "accounts for purchases" "$(send /m/purchases/settings /m/purchases/settings/save payable=202 tax=118)" "303 /m/purchases"
+send /contacts /contacts name=Acme supplier=1 >/dev/null
+is "supplier order" "$(send /m/purchases/new /m/purchases/new/save supplier=2 date=2026-01-10 product1=NAIL quantity1=10 price1=6)" "303 /m/purchases/order/1"
+is "a refused one keeps the form" "$(send /m/purchases/new /m/purchases/new/save supplier=2 date=2026-01-10 product1=NAIL quantity1=7.5 price1=6) $(grep -c 'value="7.5"' "$bin/out")" "422  1"
+is "receive a part" "$(send /m/purchases/order/1 /m/purchases/order/1/receive q1=4 warehouse=MAIN date=2026-01-11)" "303 /m/purchases/order/1"
+has "stock has it" /stock "14 piece"
+is "supplier bill" "$(send /m/purchases/order/1 /m/purchases/order/1/bill reference=F-1 tax=3.84 date=2026-01-11 due=2026-02-11)" "303 /m/purchases/bill/1"
+is "pay it" "$(send /m/purchases/bill/1 /m/purchases/bill/1/pay amount=27.84 account=102 date=2026-01-12)" "303 /m/purchases/bill/1"
+is "take the payment back" "$(send /m/purchases/bill/1 /m/purchases/bill/1/unpay payment=1 date=2026-01-12)" "303 /m/purchases/bill/1"
+is "take the bill back" "$(send /m/purchases/bill/1 /m/purchases/bill/1/void date=2026-01-12)" "303 /m/purchases/bill/1"
+is "send the goods back" "$(send /m/purchases/order/1 /m/purchases/order/1/back receipt=4 date=2026-01-12)" "303 /m/purchases/order/1"
+has "stock is as before" /stock "10 piece"
+is "no such module" "$(code "$site/m/nothing") $(send /m/purchases/new /m/nothing/save x=1)" "404 422 "
+has "its permissions" /roles 'purchases.pay: pay suppliers'
+is "a role" "$(send /roles /roles/save name=Buyer may=purchases.read may=purchases.order)" "303 /roles"
+has "is saved" /users "purchases.order, purchases.read"
+is "not the administrator's" "$(send /roles /roles/save name=Administrator may=sales.read)" "422 "
+
 # A seller who starts with a temporary password.
 is "add a user" "$(send /users /users/add login=beto name=Beto role=Seller "company=Shop & Co")" "200 "
 beto=$(grep -o 'class="secret">[^<]*' "$bin/out" | sed 's/.*>//')
@@ -107,6 +131,8 @@ is "changes the password" "$(send /account /account/password "old=$beto" "new=an
 is "sees the orders" "$(code "$site/")" 200
 is "but no book" "$(code "$site/book")" 404
 is "nor its link" "$(curl "$site/" | grep -c 'href="/book"')" 0
+is "nor purchases" "$(code "$site/m/purchases") $(send /account /m/purchases/new/save supplier=2 date=2026-01-10 product1=NAIL quantity1=1 price1=1)" "404 422 "
+is "nor roles" "$(code "$site/roles") $(send /account /roles/save name=Seller may=erp.admin)" "404 422 "
 is "nor users" "$(code "$site/users")" 404
 is "nor a button to invoice" "$(curl "$site/orders/1" | grep -c '/orders/1/invoice')" 0
 is "and can't invoice" "$(send /account /orders/1/invoice q2=1 date=2026-01-10 due=2026-01-10)" "422 "

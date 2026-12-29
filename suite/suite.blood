@@ -15,5 +15,72 @@ pub fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 5, name: "stock", up: erp.stock.SCHEMA },
         sql.Migration { version: 6, name: "sales", up: erp.sales.SCHEMA },
         sql.Migration { version: 7, name: "signin", up: erp.signin.SCHEMA },
+        sql.Migration { version: 8, name: "modules", up: MODULES },
     ]
+}
+
+const MODULES: str = r#"
+CREATE TABLE erp_module_steps (
+    module TEXT NOT NULL,
+    step BIGINT NOT NULL,
+    hash TEXT NOT NULL,
+    at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (module, step)
+);
+"#
+
+pub enum ModuleError {
+    /// A name has only lower case letters, digits and `_`, and starts with a letter.
+    BadName { name: str },
+    /// This step already ran with other text. Add a new one instead of changing it.
+    Changed { module: str, step: u64 },
+    /// The step failed, and left nothing behind.
+    Failed { module: str, step: u64, cause: sql.Error },
+    Database { cause: sql.Error },
+}
+
+impl std.Show for ModuleError {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadName { name } => s.push("'$name' is not a name for a module")
+            .Changed { module, step } => s.push("step $step of the module '$module' changed after it ran")
+            .Failed { module, step, cause } => s.push("step $step of the module '$module' failed: $cause")
+            .Database { cause } => s.push("the database failed: $cause")
+        }
+    }
+}
+
+/// Runs the `steps` of a module that didn't run yet, in order, and returns how many. Each module counts its
+/// own, so modules by different people don't have to agree on numbers. Run [[migrate]] first. A step is
+/// SQL without `BEGIN` or `COMMIT`: it runs whole or not at all.
+pub fn migrate_module(module: str, steps: Vec<str>) -> u64 needs { sql.Db } fails { ModuleError } {
+    if !is_name(module) { fail ModuleError.BadName { name: module.clone() } }
+    let ran: u64 = 0
+    for i in 0..steps.len() {
+        let step = i + 1
+        let hash = std.enc.hex_32(std.crypto.sha256(steps[i]))
+        let known = known_hash(module, step) catch { cause => fail ModuleError.Database { cause } }
+        if known is .Some(k) {
+            if k != hash { fail ModuleError.Changed { module: module.clone(), step } }
+            continue
+        }
+        // The row goes first: if two programs start at once, the second one stops there.
+        let text = "INSERT INTO erp_module_steps (module, step, hash) VALUES ('$module', $step, '$hash');\n${steps[i]}"
+        sql.exec_script(text) catch { cause => fail ModuleError.Failed { module: module.clone(), step, cause } }
+        ran += 1
+    }
+    ran
+}
+
+fn known_hash(module: str, step: u64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT hash FROM erp_module_steps WHERE module = $module AND step = $step".scalar_opt<str>()?
+}
+
+fn is_name(s: str) -> bool {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 40 || b[0] < 97 || b[0] > 122 { return false }
+    for i in 0..b.len {
+        if !(b[i] >= 97 && b[i] <= 122 || b[i] >= 48 && b[i] <= 57 || b[i] == 95) { return false }
+    }
+    true
 }

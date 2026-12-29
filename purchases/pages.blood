@@ -1,0 +1,202 @@
+namespace erp.purchases
+
+const NAME: str = "purchases"
+const LINES: u64 = 6
+
+/// This module in the pages. Put it after `erp.web.NoModules`.
+pub layer Module: erp.web.Modules needs { erp.web.Modules, sql.Db } {
+    fn all() -> Vec<erp.web.About> {
+        let out = erp.web.Modules.all()
+        out.push(erp.web.About {
+            name: NAME
+            links: [erp.web.Link { permission: READ, path: "/m/purchases", name: "Purchases" }]
+            permissions: [
+                (READ, "see orders to suppliers and their bills"), (ORDER, "write and cancel orders to suppliers"), (BILL, "record supplier bills")
+                (PAY, "pay suppliers"), (SETTINGS, "choose accounts for purchases")
+            ]
+            steps: [SCHEMA]
+        })
+        out
+    }
+
+    fn show(module: str, p: erp.web.Page, at: Vec<str>, form: Vec<(str, str)>) -> (str, html.Html) fails { erp.web.Problem } {
+        if module != NAME { return erp.web.Modules.show(module, p, at, form)? }
+        if at.is_empty() { return home(p)? }
+        if at.len() == 1 && at[0] == "new" { return new_order(p, form)? }
+        if at.len() == 1 && at[0] == "settings" { return settings_page(p)? }
+        if at.len() == 2 && at[0] == "order" { return order_page(p, erp.web.number_of(at[1])?)? }
+        if at.len() == 2 && at[0] == "bill" { return bill_page(p, erp.web.number_of(at[1])?)? }
+        fail erp.web.Problem { text: "there is no such page" }
+    }
+
+    fn act(module: str, p: erp.web.Page, at: Vec<str>, action: str, form: Vec<(str, str)>) -> erp.web.Done fails { erp.web.Problem } {
+        if module != NAME { return erp.web.Modules.act(module, p, at, action, form)? }
+        let page = if at.is_empty() { "" } else { at[0].clone() }
+        if page == "new" && action == "save" { return .Go { to: "/m/purchases/order/${save_order(p, form)?}" } }
+        if page == "order" && at.len() == 2 && action == "cancel" {
+            erp.web.ok(try cancel(p.s, erp.web.number_of(at[1])?))?
+            return .Go { to: "/m/purchases" }
+        }
+        let books = erp.web.ok(try erp.accounting.open(p.s))?
+        if page == "settings" && action == "save" {
+            erp.web.ok(try configure(books, p.s, erp.web.field(form, "payable"), erp.web.field(form, "tax")))?
+            return .Go { to: "/m/purchases" }
+        }
+        if at.len() != 2 { fail erp.web.Problem { text: "there is no such action" } }
+        let n = erp.web.number_of(at[1])?
+        let date = erp.web.day_of(erp.web.field(form, "date"))?
+        match "$page $action" {
+            "order receive" => { let _ = erp.web.ok(try receive(mut books, p.s, n, date, erp.web.field(form, "warehouse"), parts(form)?))? }
+            "order back" => erp.web.ok(try send_back(mut books, p.s, erp.web.number_of(erp.web.field(form, "receipt"))?, date))?
+            "order bill" => {
+                let made = erp.web.ok(try bill(mut books, p.s, n, erp.web.field(form, "reference"), date, erp.web.day_of(erp.web.field(form, "due"))?, erp.web.decimal_of(erp.web.field(form, "tax"), "the tax")?))?
+                return .Go { to: "/m/purchases/bill/$made" }
+            }
+            "bill pay" => { let _ = erp.web.ok(try pay(mut books, p.s, n, date, erp.web.decimal_of(erp.web.field(form, "amount"), "the amount")?, erp.web.field(form, "account")))? }
+            "bill unpay" => erp.web.ok(try unpay(mut books, p.s, erp.web.number_of(erp.web.field(form, "payment"))?, date))?
+            "bill void" => erp.web.ok(try void(mut books, p.s, n, date))?
+            _ => fail erp.web.Problem { text: "there is no such action" }
+        }
+        .Go { to: "/m/purchases/$page/$n" }
+    }
+}
+
+fn parts(form: Vec<(str, str)>) -> Vec<Part> fails { erp.web.Problem } {
+    let out: Vec<Part> = []
+    for (key, value) in form {
+        if !key.starts_with("q") || value.trim().is_empty() { continue }
+        let quantity = erp.web.decimal_of(value, "the quantity")?
+        if !quantity.is_zero() { out.push(Part { line: erp.web.number_of(key[1..key.len()])?.to_u64(), quantity }) }
+    }
+    out
+}
+
+fn save_order(p: erp.web.Page, form: Vec<(str, str)>) -> i64 needs { sql.Db } fails { erp.web.Problem } {
+    let lines: Vec<Line> = []
+    for i in 1..LINES + 1 {
+        if erp.web.field(form, "quantity$i").is_empty() { continue }
+        lines.push(Line { product: erp.web.field(form, "product$i"), quantity: erp.web.decimal_of(erp.web.field(form, "quantity$i"), "the quantity of line $i")?, price: erp.web.decimal_of(erp.web.field(form, "price$i"), "the price of line $i")? })
+    }
+    erp.web.ok(try order(p.s, erp.web.number_of(erp.web.field(form, "supplier"))?, erp.web.day_of(erp.web.field(form, "date"))?, lines))?
+}
+
+fn home(p: erp.web.Page) -> (str, html.Html) needs { sql.Db } fails { erp.web.Problem } {
+    let ready = erp.web.ok(try settings(p.s))? is .Some(_)
+    let rows: Vec<html.Html> = []
+    for o in erp.web.ok(try orders(p.s))? {
+        let todo = if o.cancelled { "cancelled" } else if o.to_receive && o.to_bill { "receive, bill" } else if o.to_receive { "receive" } else if o.to_bill { "bill" } else { "done" }
+        rows.push(html"<tr><td><a href=\"/m/purchases/order/${o.number}\">${o.number}</a></td><td>${o.date}</td><td>${o.supplier}</td><td>$todo</td></tr>")
+    }
+    let table = if rows.is_empty() { html"<p class=\"empty\">No orders to suppliers yet.</p>" } else { html"<div class=\"wide\"><table><thead><tr><th>Order</th><th>Date</th><th>Supplier</th><th>Left to do</th></tr></thead><tbody>$rows</tbody></table></div>" }
+    let bills_of = erp.web.ok(try bills(p.s))?
+    let owed = if bills_of.is_empty() { html.Html.empty() } else { html"<h2>Bills</h2>${bill_table(bills_of)}" }
+    let new = if ready && erp.web.may(p, ORDER)? { html"<p><a class=\"button\" href=\"/m/purchases/new\">New order</a></p>" } else { html.Html.empty() }
+    let set = if erp.web.may(p, SETTINGS)? { html"<p><a href=\"/m/purchases/settings\">Accounts for purchases</a></p>" } else { html.Html.empty() }
+    let first = if ready { html.Html.empty() } else { html"<p>Somebody has to choose the accounts for purchases first.</p>" }
+    ("Purchases", html"$first$new$table$owed$set")
+}
+
+fn bill_table(list: Vec<Bill>) -> html.Html {
+    let rows: Vec<html.Html> = []
+    for b in list {
+        let state = if b.voided { " (taken back)" } else { "" }
+        rows.push(html"<tr><td><a href=\"/m/purchases/bill/${b.number}\">${b.reference}</a>$state</td><td>${b.supplier}</td><td>${b.date}</td><td>${b.due}</td><td class=\"n\">${b.total}</td><td class=\"n\">${b.owed}</td></tr>")
+    }
+    html"<div class=\"wide\"><table><thead><tr><th>Bill</th><th>Supplier</th><th>Date</th><th>Due</th><th class=\"n\">Total</th><th class=\"n\">Owed</th></tr></thead><tbody>$rows</tbody></table></div>"
+}
+
+fn settings_page(p: erp.web.Page) -> (str, html.Html) needs { sql.Db } fails { erp.web.Problem } {
+    let now = erp.web.ok(try settings(p.s))?
+    let payable = if now is .Some(x) { x.payable.clone() } else { "" }
+    let tax = if now is .Some(x) { x.tax.clone() } else { "" }
+    ("Accounts for purchases", html"""
+    <p>Add them in the book first, if they are not there. They can't be the account where receipts go.</p>
+    <form method="post" action="/m/purchases/settings/save">${erp.web.ticket(p)}<div class="fields"><label>Owed to suppliers<input name="payable" value="$payable" required></label><label>Tax paid to suppliers<input name="tax" value="$tax" required></label></div><button>Save</button></form>
+    """)
+}
+
+fn new_order(p: erp.web.Page, form: Vec<(str, str)>) -> (str, html.Html) needs { sql.Db } fails { erp.web.Problem } {
+    let suppliers: Vec<erp.web.Choice> = []
+    for c in erp.web.ok(try erp.contacts.search(p.s, "", 1000))? { if c.supplier { suppliers.push(erp.web.option("${c.id}", c.name, erp.web.field(form, "supplier"))) } }
+    if suppliers.is_empty() { fail erp.web.Problem { text: "Add a supplier in Contacts first." } }
+    let items = erp.web.ok(try erp.stock.items(p.s))?
+    let rows: Vec<html.Html> = []
+    for i in 1..LINES + 1 {
+        let products: Vec<erp.web.Choice> = []
+        for x in items { if x.active { products.push(erp.web.option(x.code, "${x.code} · ${x.name}", erp.web.field(form, "product$i"))) } }
+        rows.push(html"<tr><td><select name=\"product$i\" aria-label=\"Product of line $i\">$products</select></td><td><input class=\"n\" name=\"quantity$i\" value=\"${erp.web.field(form, "quantity$i")}\" inputmode=\"decimal\" aria-label=\"Quantity of line $i\"></td><td><input class=\"n\" name=\"price$i\" value=\"${erp.web.field(form, "price$i")}\" inputmode=\"decimal\" aria-label=\"Price of line $i\"></td></tr>")
+    }
+    let date = if erp.web.field(form, "date").is_empty() { erp.web.today()? } else { erp.web.field(form, "date") }
+    ("New order to a supplier", html"""
+    <form method="post" action="/m/purchases/new/save">${erp.web.ticket(p)}
+    <div class="fields"><label>Supplier<select name="supplier" required>$suppliers</select></label><label>Date<input type="date" name="date" value="$date" required></label></div>
+    <div class="wide"><table class="edit"><thead><tr><th>Product</th><th class="n">Quantity</th><th class="n">Price</th></tr></thead><tbody>$rows</tbody></table></div>
+    <p class="note">Lines without a quantity are left out. Prices are for one unit, before tax.</p>
+    <button>Save order</button></form>
+    """)
+}
+
+fn order_page(p: erp.web.Page, n: i64) -> (str, html.Html) needs { sql.Db } fails { erp.web.Problem } {
+    let found = erp.web.ok(try orders(p.s, .Some(n)))?
+    if found.is_empty() { fail erp.web.Problem { text: "there is no order $n" } }
+    let o = found[0].clone()
+    let day = erp.web.today()?
+    let rows: Vec<html.Html> = []
+    let left: Vec<html.Html> = []
+    let untouched = true
+    for l in erp.web.ok(try lines(p.s, n))? {
+        rows.push(html"<tr><td>${l.product}</td><td>${l.name}</td><td class=\"n\">${l.quantity}</td><td class=\"n\">${l.price}</td><td class=\"n\">${l.received}</td></tr>")
+        if l.left != l.quantity { untouched = false }
+        if !erp.web.decimal_of(l.left, "it")?.is_zero() { left.push(html"<label>${l.name}<input class=\"n\" name=\"q${l.position}\" value=\"${l.left}\" inputmode=\"decimal\"></label>") }
+    }
+    let forms: Vec<html.Html> = []
+    if o.to_receive && erp.web.may(p, erp.stock.MOVE)? {
+        let places: Vec<erp.web.Choice> = []
+        for w in erp.web.ok(try erp.stock.warehouses(p.s))? { places.push(erp.web.option(w.code, w.name, "")) }
+        forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/order/$n/receive\">${erp.web.ticket(p)}<h2>Receive</h2><div class=\"fields\">$left<label>Into<select name=\"warehouse\">$places</select></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Receive</button></form>")
+    }
+    if o.to_bill && erp.web.may(p, BILL)? {
+        forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/order/$n/bill\">${erp.web.ticket(p)}<h2>Record the supplier's bill</h2><p class=\"note\">It covers everything received that has no bill yet.</p><div class=\"fields\"><label>Its number<input name=\"reference\" required></label><label>Tax on it<input class=\"n\" name=\"tax\" value=\"0\" inputmode=\"decimal\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label><label>Due<input type=\"date\" name=\"due\" value=\"$day\" required></label></div><button>Record bill</button></form>")
+    }
+    if untouched && !o.cancelled && erp.web.may(p, ORDER)? { forms.push(html"<form method=\"post\" action=\"/m/purchases/order/$n/cancel\">${erp.web.ticket(p)}<button class=\"plain\">Cancel order</button></form>") }
+    let can_return = erp.web.may(p, erp.stock.ADJUST)?
+    let came: Vec<html.Html> = []
+    for r in erp.web.ok(try receipts(p.s, n))? {
+        let end = if r.returned { html"sent back" } else if r.bill is .Some(b) { html"<a href=\"/m/purchases/bill/$b\">bill $b</a>" } else if !can_return { html.Html.empty() } else {
+            html"<form method=\"post\" action=\"/m/purchases/order/$n/back\">${erp.web.ticket(p)}${erp.web.hidden("receipt", "${r.id}")}${erp.web.hidden("date", day)}<button class=\"plain\">Send back today</button></form>"
+        }
+        came.push(html"<tr><td>${r.date}</td><td>${r.product}</td><td class=\"n\">${r.quantity}</td><td class=\"n\">${r.value}</td><td>$end</td></tr>")
+    }
+    let received = if came.is_empty() { html.Html.empty() } else { html"<h2>Received</h2><div class=\"wide\"><table><thead><tr><th>Date</th><th>Product</th><th class=\"n\">Quantity</th><th class=\"n\">Cost</th><th></th></tr></thead><tbody>$came</tbody></table></div>" }
+    let state = if o.cancelled { ", cancelled" } else { "" }
+    ("Order $n to ${o.supplier}", html"""
+    <p>${o.date}$state</p>
+    <div class="wide"><table><thead><tr><th>Product</th><th>Name</th><th class="n">Quantity</th><th class="n">Price</th><th class="n">Received</th></tr></thead><tbody>$rows</tbody></table></div>
+    $forms$received
+    """)
+}
+
+fn bill_page(p: erp.web.Page, n: i64) -> (str, html.Html) needs { sql.Db } fails { erp.web.Problem } {
+    let found = erp.web.ok(try bills(p.s, .None, .Some(n)))?
+    if found.is_empty() { fail erp.web.Problem { text: "there is no bill $n" } }
+    let b = found[0].clone()
+    let day = erp.web.today()?
+    let pays = erp.web.may(p, PAY)?
+    let paid: Vec<html.Html> = []
+    for x in erp.web.ok(try payments(p.s, n))? {
+        let end = if x.undone || !pays { html.Html.empty() } else { html"<form method=\"post\" action=\"/m/purchases/bill/$n/unpay\">${erp.web.ticket(p)}${erp.web.hidden("payment", "${x.id}")}${erp.web.hidden("date", day)}<button class=\"plain\">Take back today</button></form>" }
+        paid.push(html"<tr><td>${x.date}</td><td class=\"n\">${x.amount}</td><td>${x.account}</td><td>$end</td></tr>")
+    }
+    let table = if paid.is_empty() { html.Html.empty() } else { html"<h2>Payments</h2><div class=\"wide\"><table><thead><tr><th>Date</th><th class=\"n\">Amount</th><th>Account</th><th></th></tr></thead><tbody>$paid</tbody></table></div>" }
+    let forms: Vec<html.Html> = []
+    if pays && !erp.web.decimal_of(b.owed, "it")?.is_zero() {
+        forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/bill/$n/pay\">${erp.web.ticket(p)}<h2>Record a payment</h2><div class=\"fields\"><label>Amount<input class=\"n\" name=\"amount\" value=\"${b.owed}\" inputmode=\"decimal\" required></label><label>From account<input name=\"account\" value=\"102\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Record payment</button></form>")
+    }
+    if !b.voided && erp.web.decimal_of(b.paid, "it")?.is_zero() && erp.web.may(p, BILL)? { forms.push(html"<form method=\"post\" action=\"/m/purchases/bill/$n/void\">${erp.web.ticket(p)}${erp.web.hidden("date", day)}<button class=\"plain\">Take the bill back today</button></form>") }
+    let state = if b.voided { "Taken back. " } else { "" }
+    ("Bill ${b.reference} of ${b.supplier}", html"""
+    <p>$state${b.date}, due ${b.due}. From <a href="/m/purchases/order/${b.order}">order ${b.order}</a>.</p>
+    <dl class="sums"><dt>Net</dt><dd>${b.net}</dd><dt>Tax</dt><dd>${b.tax}</dd><dt>Total</dt><dd><strong>${b.total}</strong></dd><dt>Owed</dt><dd>${b.owed}</dd></dl>
+    $forms$table
+    """)
+}
