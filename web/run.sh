@@ -97,8 +97,7 @@ is "style" "$(curl -o /dev/null -w '%{http_code} %{content_type}' "$site/style.c
 # Purchases, a module: its tables, link, permissions and pages.
 has "its link" / 'href="/m/purchases"'
 is "set up later" "$(code "$site/m/purchases")" 200
-send /book /book/account code=118 "name=Tax paid" kind=Asset >/dev/null
-is "add an account" "$(send /book /book/account code=202 "name=Supplier bills" kind=Liability)" "303 /book"
+is "add an account" "$(send /book /book/account code=503 "name=Rent" kind=Expense)" "303 /book"
 is "a false account" "$(send /m/purchases/settings /m/purchases/settings/save payable=999 tax=118)" "422 "
 is "accounts for purchases" "$(send /m/purchases/settings /m/purchases/settings/save payable=202 tax=118)" "303 /m/purchases"
 send /contacts /contacts name=Acme supplier=1 >/dev/null

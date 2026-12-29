@@ -55,7 +55,7 @@ fn prepare(args: Vec<str>) needs { sql.Db } fails { Problem } {
     let books = ok(try erp.accounting.create(s, args[5]))?
     for (code, name, kind) in [
         ("101", "Cash", ledger.Kind.Asset), ("102", "Bank", ledger.Kind.Asset), ("105", "Customers", ledger.Kind.Asset), ("115", "Stock", ledger.Kind.Asset),
-        ("201", "Suppliers", ledger.Kind.Liability), ("208", "Sales tax to pay", ledger.Kind.Liability), ("301", "Capital", ledger.Kind.Equity),
+        ("118", "Tax paid to suppliers", ledger.Kind.Asset), ("201", "Goods received", ledger.Kind.Liability), ("202", "Suppliers", ledger.Kind.Liability), ("208", "Sales tax to pay", ledger.Kind.Liability), ("301", "Capital", ledger.Kind.Equity),
         ("401", "Sales", ledger.Kind.Income), ("501", "Cost of sales", ledger.Kind.Expense), ("502", "Stock differences", ledger.Kind.Expense),
     ] {
         ok(try books.add_account(s, ledger.Account { code: code.clone(), name: name.clone(), kind }))?
