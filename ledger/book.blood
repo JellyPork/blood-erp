@@ -148,6 +148,18 @@ pub fn Book.close(mut b: Book, date: std.time.Date, into: str, text: str) -> u64
     add_entry(mut b, date, text, lines, .None, .None, true)?
 }
 
+/// Puts back an entry that [[Book.entry]] gave, to rebuild a book that was saved. Its id must be the
+/// next one. It gets the same checks as a new entry, so set the lock date and close accounts afterwards.
+pub fn Book.restore(mut b: Book, e: Entry) fails { Error } {
+    if e.id != b.entries.len() + 1 { fail Error.BadEntry { id: e.id, reason: "entry ${b.entries.len() + 1} comes next" } }
+    if e.reverses is .Some(old) {
+        if old == 0 || old >= e.id { fail Error.NoEntry { id: old } }
+        if b.reversed.lookup(old) is .Some(by) { fail Error.AlreadyReversed { by } }
+    }
+    add_entry(mut b, e.date, e.text, e.lines, e.reference, e.reverses, e.closing)?
+    if e.reverses is .Some(old) { b.reversed.insert(old, e.id) }
+}
+
 pub fn Book.entry(b: Book, id: u64) -> Entry fails { Error } {
     if id == 0 || id > b.entries.len() { fail Error.NoEntry { id } }
     b.entries[id - 1].clone()

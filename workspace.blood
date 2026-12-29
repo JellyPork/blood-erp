@@ -1,4 +1,8 @@
 Workspace {
-    members: ["ledger", "example", "bench"]
+    members: ["ledger", "db", "live", "example", "bench"]
     toolchain: "0.0.26"
+    grants: [
+        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { via: ["pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
 }

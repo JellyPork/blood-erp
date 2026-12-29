@@ -6,6 +6,7 @@ pub enum Error {
     BadAccount { code: str, reason: str },
     BadCurrency { code: str, reason: str },
     BadDate { reason: str },
+    BadEntry { id: u64, reason: str },
     NoAccount { code: str },
     NoCurrency { code: str },
     NoEntry { id: u64 },
@@ -32,6 +33,7 @@ impl std.Show for Error {
             .BadAccount { code, reason } => s.push("account '$code': $reason")
             .BadCurrency { code, reason } => s.push("currency '$code': $reason")
             .BadDate { reason } => s.push(reason)
+            .BadEntry { id, reason } => s.push("entry $id: $reason")
             .NoAccount { code } => s.push("there is no account '$code'")
             .NoCurrency { code } => s.push("there is no currency '$code'")
             .NoEntry { id } => s.push("there is no entry $id")

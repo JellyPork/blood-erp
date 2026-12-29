@@ -1,0 +1,107 @@
+namespace ledger.db
+
+/// The tables, for [[migrate]] or to add to your own list of migrations.
+pub fn migrations() -> Vec<sql.Migration> {
+    [sql.Migration { version: 1, name: "ledger", up: SCHEMA }]
+}
+
+/// Creates the tables, or brings them up to date. Run it once when your program starts, and in one
+/// program at a time.
+pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } { sql.migrate(migrations())? }
+
+/// Amounts are positive for debits and negative for credits, so any `SUM(amount)` is a balance. The
+/// triggers protect the entries from other programs that write to these tables.
+priv const SCHEMA: str = r#"
+CREATE TABLE ledger_books (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    revision BIGINT NOT NULL DEFAULT 0,
+    locked DATE
+);
+
+CREATE TABLE ledger_currencies (
+    book BIGINT NOT NULL REFERENCES ledger_books,
+    position BIGINT NOT NULL,
+    code TEXT NOT NULL,
+    places BIGINT NOT NULL,
+    PRIMARY KEY (book, position),
+    UNIQUE (book, code)
+);
+
+CREATE TABLE ledger_accounts (
+    book BIGINT NOT NULL REFERENCES ledger_books,
+    code TEXT NOT NULL,
+    position BIGINT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('asset', 'liability', 'equity', 'income', 'expense')),
+    currency TEXT,
+    closed BOOLEAN NOT NULL DEFAULT false,
+    PRIMARY KEY (book, code),
+    UNIQUE (book, position),
+    FOREIGN KEY (book, currency) REFERENCES ledger_currencies (book, code)
+);
+
+CREATE TABLE ledger_entries (
+    book BIGINT NOT NULL REFERENCES ledger_books,
+    id BIGINT NOT NULL CHECK (id > 0),
+    date DATE NOT NULL,
+    text TEXT NOT NULL,
+    reference TEXT,
+    reverses BIGINT,
+    closing BOOLEAN NOT NULL,
+    posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (book, id),
+    UNIQUE (book, reference),
+    UNIQUE (book, reverses),
+    FOREIGN KEY (book, reverses) REFERENCES ledger_entries (book, id)
+);
+
+CREATE TABLE ledger_lines (
+    book BIGINT NOT NULL,
+    entry BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    account TEXT NOT NULL,
+    amount NUMERIC NOT NULL CHECK (amount <> 0),
+    currency TEXT,
+    foreign_amount NUMERIC,
+    PRIMARY KEY (book, entry, position),
+    FOREIGN KEY (book, entry) REFERENCES ledger_entries (book, id),
+    FOREIGN KEY (book, account) REFERENCES ledger_accounts (book, code),
+    FOREIGN KEY (book, currency) REFERENCES ledger_currencies (book, code),
+    CHECK ((currency IS NULL) = (foreign_amount IS NULL))
+);
+
+CREATE INDEX ledger_lines_account ON ledger_lines (book, account);
+
+CREATE FUNCTION ledger_refuse_change() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    RAISE EXCEPTION 'ledger entries never change: reverse them instead' USING ERRCODE = 'check_violation';
+END
+$body$;
+
+CREATE TRIGGER ledger_entries_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger_entries
+    FOR EACH STATEMENT EXECUTE FUNCTION ledger_refuse_change();
+CREATE TRIGGER ledger_lines_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON ledger_lines
+    FOR EACH STATEMENT EXECUTE FUNCTION ledger_refuse_change();
+
+CREATE FUNCTION ledger_check_balance() RETURNS trigger LANGUAGE plpgsql AS $body$
+DECLARE
+    b BIGINT := NEW.book;
+    e BIGINT;
+    total NUMERIC;
+    n BIGINT;
+BEGIN
+    IF TG_TABLE_NAME = 'ledger_entries' THEN e := NEW.id; ELSE e := NEW.entry; END IF;
+    SELECT sum(amount), count(*) INTO total, n FROM ledger_lines WHERE book = b AND entry = e;
+    IF n < 2 OR total <> 0 THEN
+        RAISE EXCEPTION 'ledger entry % does not balance', e USING ERRCODE = 'check_violation';
+    END IF;
+    RETURN NULL;
+END
+$body$;
+
+CREATE CONSTRAINT TRIGGER ledger_entries_balance AFTER INSERT ON ledger_entries
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ledger_check_balance();
+CREATE CONSTRAINT TRIGGER ledger_lines_balance AFTER INSERT ON ledger_lines
+    DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ledger_check_balance();
+"#

@@ -142,6 +142,20 @@ test "reversing" {
     assert (try b.entry(0)) is .Err(_)
 }
 
+test "refused restores" {
+    let b = year()?
+    let e = b.entry(5)?
+    std.test.assert_eq("not next", try { b.restore(e)?; "" } catch { x => std.text.show(x) }, "entry 5: entry 7 comes next")
+    e.id = 7
+    e.reverses = .Some(7)
+    std.test.assert_eq("itself", try { b.restore(e)?; "" } catch { x => std.text.show(x) }, "there is no entry 7")
+    b.reverse(5, on(6, 1), "Undone")?
+    e.id = 8
+    e.reverses = .Some(5)
+    std.test.assert_eq("twice", try { b.restore(e)?; "" } catch { x => std.text.show(x) }, "entry 7 already reverses it")
+    assert b.len() == 7
+}
+
 test "refused entries" {
     let b = year()?
     let d = on(7, 1)
@@ -291,14 +305,15 @@ test "reports match the entries added up again" (seed: u64, mut t: std.Tape) {
 }
 
 @tag("property")
-test "posting the entries again makes the same book" (seed: u64, mut t: std.Tape) {
+test "restoring the entries makes the same book" (seed: u64, mut t: std.Tape) {
     let b = random_book(mut t)?
     let copy = shop()?
     for id in 1..b.len() + 1 {
-        let e = b.entry(id)?
-        let new = if e.reverses is .Some(old) { copy.reverse(old, e.date, e.text)? } else if e.closing { copy.close(e.date, "304", e.text)? } else { copy.post(e.date, e.text, e.lines, e.reference)? }
-        assert new == id
+        copy.restore(b.entry(id)?)?
+        // What was reversed once can't be reversed again in the copy.
+        if b.entry(id)?.reverses is .Some(old) { assert (try copy.reverse(old, on(12, 31), "x")) is .Err(_) }
     }
+    assert copy.len() == b.len()
     std.test.assert_eq("trial", show_trial(copy, on(1, 1), on(12, 31)), show_trial(b, on(1, 1), on(12, 31)))
     std.test.assert_eq("profit", "${copy.income(on(1, 1), on(12, 31)).profit}", "${b.income(on(1, 1), on(12, 31)).profit}")
 }

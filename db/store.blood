@@ -1,0 +1,377 @@
+/// Keeps [[ledger.Book]]s in PostgreSQL. The database has the entries, and each [[Store]] has a copy of
+/// its book in memory, which it brings up to date before every change. The rules and the reports are
+/// those of `ledger`.
+namespace ledger.db
+
+pub enum Error {
+    /// The entry or the change breaks a rule of the book. Nothing was saved.
+    Refused { cause: ledger.Error },
+    Database { cause: sql.Error },
+    NoBook { name: str },
+    BookExists { name: str },
+    /// The tables hold something that `ledger` refuses, so another program wrote it.
+    BadData { reason: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Refused { cause } => s.push("$cause")
+            .Database { cause } => s.push("the database failed: $cause")
+            .NoBook { name } => s.push("there is no book '$name'")
+            .BookExists { name } => s.push("the book '$name' already exists")
+            .BadData { reason } => s.push("the saved book is damaged: $reason")
+        }
+    }
+}
+
+/// A saved book. Many programs can have the same one open: their changes go one after another.
+pub struct Store {
+    priv id: i64,
+    priv book: ledger.Book,
+    /// Counts the changes to anything but entries. A different number in the database means that the
+    /// copy has to be loaded again.
+    priv revision: i64,
+    /// True while the copy may differ from the database: a change was made and not committed.
+    priv stale: bool,
+}
+
+/// Saves a new, empty book. See [[ledger.Book.new]].
+pub fn create(name: str, currency: str, places: u8 = 2) -> Store needs { sql.Db } fails { Error } {
+    let book = allowed(try ledger.Book.new(currency, places))?
+    let id = transact(|tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let made = saved(try sql"INSERT INTO ledger_books (name) VALUES ($name) ON CONFLICT (name) DO NOTHING RETURNING id".scalar_opt<i64>())?
+            let .Some(id) = made else { fail Error.BookExists { name: name.clone() } }
+            save_currency(id, 0, currency, places)?
+            id
+        }
+    })?
+    Store { id, book, revision: 0, stale: false }
+}
+
+/// Loads a saved book.
+pub fn open(name: str) -> Store needs { sql.Db } fails { Error } {
+    let .Some(id) = saved(try sql"SELECT id FROM ledger_books WHERE name = $name".scalar_opt<i64>())? else { fail Error.NoBook { name: name.clone() } }
+    let s = Store { id, book: empty_book()?, revision: 0, stale: true }
+    s.refresh()?
+    s
+}
+
+/// The book as of the last change or [[Store.refresh]] here, to read balances and reports.
+pub fn Store.book(s: Store) -> view ledger.Book { s.book }
+
+/// Brings in what others have changed.
+pub fn Store.refresh(mut s: Store) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () { provide { sql.InTx(tx) } { catch_up(mut s, false)? } })?
+}
+
+/// See [[ledger.Book.post]]. After a [[Error.Database]] the entry may or may not be saved, as when the
+/// connection drops during the commit. Posting again with the same `reference` is safe.
+pub fn Store.post(mut s: Store, date: std.time.Date, text: str, lines: Vec<ledger.Line>, reference: Option<str> = .None) -> u64
+    needs { sql.Db } fails { Error }
+{
+    let id = transact(|tx: u64| -> u64 {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            let id = allowed(try s.book.post(date, text, lines, reference))?
+            s.stale = true
+            save_entry(s, id)?
+            id
+        }
+    })?
+    s.stale = false
+    id
+}
+
+/// See [[ledger.Book.reverse]].
+pub fn Store.reverse(mut s: Store, id: u64, date: std.time.Date, text: str) -> u64 needs { sql.Db } fails { Error } {
+    let new = transact(|tx: u64| -> u64 {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            let new = allowed(try s.book.reverse(id, date, text))?
+            s.stale = true
+            save_entry(s, new)?
+            new
+        }
+    })?
+    s.stale = false
+    new
+}
+
+/// See [[ledger.Book.close]].
+pub fn Store.close(mut s: Store, date: std.time.Date, into: str, text: str) -> u64 needs { sql.Db } fails { Error } {
+    let id = transact(|tx: u64| -> u64 {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            let id = allowed(try s.book.close(date, into, text))?
+            s.stale = true
+            save_entry(s, id)?
+            id
+        }
+    })?
+    s.stale = false
+    id
+}
+
+/// See [[ledger.Book.add_currency]].
+pub fn Store.add_currency(mut s: Store, code: str, places: u8 = 2) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            allowed(try s.book.add_currency(code, places))?
+            s.stale = true
+            let n = saved(try sql"SELECT count(*) FROM ledger_currencies WHERE book = ${s.id}".scalar<i64>())?
+            save_currency(s.id, n, code, places)?
+            revise(mut s)?
+        }
+    })?
+    s.stale = false
+}
+
+/// See [[ledger.Book.add_account]].
+pub fn Store.add_account(mut s: Store, account: ledger.Account) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            let position = s.book.accounts().len()
+            allowed(try s.book.add_account(account))?
+            s.stale = true
+            let _ = saved(try sql"INSERT INTO ledger_accounts (book, code, position, name, kind, currency) VALUES (${s.id}, ${account.code}, $position, ${account.name}, ${kind_text(account.kind)}, ${account.currency})".exec())?
+            revise(mut s)?
+        }
+    })?
+    s.stale = false
+}
+
+/// See [[ledger.Book.close_account]].
+pub fn Store.close_account(mut s: Store, code: str) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            allowed(try s.book.close_account(code))?
+            s.stale = true
+            let _ = saved(try sql"UPDATE ledger_accounts SET closed = true WHERE book = ${s.id} AND code = $code".exec())?
+            revise(mut s)?
+        }
+    })?
+    s.stale = false
+}
+
+/// See [[ledger.Book.reopen_account]].
+pub fn Store.reopen_account(mut s: Store, code: str) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            allowed(try s.book.reopen_account(code))?
+            s.stale = true
+            let _ = saved(try sql"UPDATE ledger_accounts SET closed = false WHERE book = ${s.id} AND code = $code".exec())?
+            revise(mut s)?
+        }
+    })?
+    s.stale = false
+}
+
+/// See [[ledger.Book.lock]].
+pub fn Store.lock(mut s: Store, until: Option<std.time.Date>) needs { sql.Db } fails { Error } {
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            catch_up(mut s, true)?
+            s.stale = true
+            s.book.lock(until)
+            let day: Option<str> = if until is .Some(d) { .Some("$d") } else { .None }
+            let _ = saved(try sql"UPDATE ledger_books SET locked = $day WHERE id = ${s.id}".exec())?
+            revise(mut s)?
+        }
+    })?
+    s.stale = false
+}
+
+@derive(Copy, sql.Row)
+struct BookRow {
+    revision: i64,
+    locked: Option<i64>,
+}
+
+@derive(sql.Row)
+struct CurrencyRow {
+    code: str,
+    places: u8,
+}
+
+@derive(sql.Row)
+struct AccountRow {
+    code: str,
+    name: str,
+    kind: str,
+    currency: Option<str>,
+    closed: bool,
+}
+
+@derive(sql.Row)
+struct EntryRow {
+    id: u64,
+    day: i64,
+    text: str,
+    reference: Option<str>,
+    reverses: Option<u64>,
+    closing: bool,
+}
+
+@derive(sql.Row)
+struct LineRow {
+    entry: u64,
+    account: str,
+    amount: str,
+    currency: Option<str>,
+    foreign_amount: Option<str>,
+}
+
+/// Makes the copy equal to the database, and holds the book's row until the transaction ends so that
+/// it stays equal. Writers wait for each other. Readers only wait for writers.
+fn catch_up(mut s: Store, write: bool) needs { sql.Db } fails { Error } {
+    let hold = if write { sql.frag("FOR UPDATE") } else { sql.frag("FOR SHARE") }
+    let row = saved(try sql"SELECT revision, locked - DATE '1970-01-01' AS locked FROM ledger_books WHERE id = ${s.id} $hold".query_one<BookRow>())?
+    let reload = s.stale || row.revision != s.revision
+    s.stale = true
+    // shortcut: a new account or lock date makes every other store load all entries again. Fine up to
+    // about a million entries; past that, load the changed settings alone.
+    let accounts: Vec<AccountRow> = []
+    if reload {
+        s.book = load_settings(s.id, mut accounts)?
+    }
+    load_entries(mut s.book, s.id)?
+    if reload {
+        for a in accounts { if a.closed { damaged(try s.book.close_account(a.code))? } }
+        if row.locked is .Some(d) { s.book.lock(.Some(std.time.civil_from_days(d))) }
+        s.revision = row.revision
+    }
+    s.stale = false
+}
+
+/// The currencies and accounts without any entry. All accounts are open, because the ones that are
+/// closed now may have entries.
+fn load_settings(id: i64, mut accounts: Vec<AccountRow>) -> ledger.Book needs { sql.Db } fails { Error } {
+    let currencies = saved(try sql"SELECT code, places FROM ledger_currencies WHERE book = $id ORDER BY position".query_as<CurrencyRow>())?
+    if currencies.is_empty() { fail Error.BadData { reason: "it has no currency" } }
+    let book = damaged(try ledger.Book.new(currencies[0].code, currencies[0].places))?
+    for i in 1..currencies.len() { damaged(try book.add_currency(currencies[i].code, currencies[i].places))? }
+    accounts = saved(try sql"SELECT code, name, kind, currency, closed FROM ledger_accounts WHERE book = $id ORDER BY position".query_as<AccountRow>())?
+    for a in accounts {
+        damaged(try book.add_account(ledger.Account { code: a.code.clone(), name: a.name.clone(), kind: kind_of(a.kind)?, currency: a.currency.clone() }))?
+    }
+    book
+}
+
+fn load_entries(mut book: ledger.Book, id: i64) needs { sql.Db } fails { Error } {
+    let last = book.len()
+    let entries = saved(try sql"SELECT id, date - DATE '1970-01-01' AS day, text, reference, reverses, closing FROM ledger_entries WHERE book = $id AND id > $last ORDER BY id".query_as<EntryRow>())?
+    if entries.is_empty() { return }
+    let lines = saved(try sql"SELECT entry, account, amount, currency, foreign_amount FROM ledger_lines WHERE book = $id AND entry > $last ORDER BY entry, position".query_as<LineRow>())?
+    let at: u64 = 0
+    for e in entries {
+        let mine: Vec<ledger.Line> = []
+        while at < lines.len() && lines[at].entry == e.id {
+            mine.push(line_of(lines[at])?)
+            at += 1
+        }
+        damaged(try book.restore(ledger.Entry {
+            id: e.id, date: std.time.civil_from_days(e.day), text: e.text.clone(), reference: e.reference.clone(),
+            lines: mine, reverses: e.reverses, closing: e.closing,
+        }))?
+    }
+}
+
+fn line_of(r: LineRow) -> ledger.Line fails { Error } {
+    let amount = number(r.amount)?
+    let foreign: Option<ledger.Foreign> = .None
+    if r.currency is .Some(c) && r.foreign_amount is .Some(f) {
+        let n = number(f)?
+        if !n.is_zero() && n.is_negative() != amount.is_negative() { fail Error.BadData { reason: "entry ${r.entry} has a debit and a credit in one line" } }
+        foreign = .Some(ledger.Foreign { amount: n.abs(), currency: c.clone() })
+    }
+    ledger.Line { account: r.account.clone(), side: if amount.is_negative() { .Credit } else { .Debit }, amount: amount.abs(), foreign }
+}
+
+fn number(s: str) -> decimal.Decimal fails { Error } {
+    decimal.Decimal.parse(s) catch { _ => fail Error.BadData { reason: "'$s' is not an amount" } }
+}
+
+/// Runs `body` in a transaction, which it commits only if `body` works. A block uses the services of
+/// where it was written, so `body` has to provide `sql.InTx` itself.
+@inline
+fn transact<T>(body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = saved(try sql.Db.begin(.Immediate))?
+    let committed = false
+    defer { if !committed { let _ = try sql.Db.rollback(tx) } }
+    let out = body(tx)?
+    saved(try sql.Db.commit(tx))?
+    committed = true
+    out
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Database { cause }
+    }
+}
+
+fn allowed<T>(move r: Result<T, ledger.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Refused { cause }
+    }
+}
+
+/// The value of `r`. What `ledger` refuses while loading was not written by this package.
+fn damaged<T>(move r: Result<T, ledger.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(e) => fail Error.BadData { reason: "$e" }
+    }
+}
+
+fn save_entry(s: Store, id: u64) needs { sql.Db } fails { Error } {
+    let e = damaged(try s.book.entry(id))?
+    let b = sql.batch()
+    let _ = b.exec(sql"INSERT INTO ledger_entries (book, id, date, text, reference, reverses, closing) VALUES (${s.id}, $id, ${"${e.date}"}, ${e.text}, ${e.reference}, ${e.reverses}, ${e.closing})")
+    for i in 0..e.lines.len() {
+        let l = e.lines[i].clone()
+        let currency: Option<str> = .None
+        let foreign: Option<str> = .None
+        if l.foreign is .Some(f) {
+            currency = .Some(f.currency.clone())
+            foreign = .Some(signed(l.side, f.amount))
+        }
+        let _ = b.exec(sql"INSERT INTO ledger_lines (book, entry, position, account, amount, currency, foreign_amount) VALUES (${s.id}, $id, $i, ${l.account}, ${signed(l.side, l.amount)}, $currency, $foreign)")
+    }
+    let _ = saved(try b.run())?
+}
+
+fn signed(side: ledger.Side, x: decimal.Decimal) -> str { if side == .Debit { "$x" } else { "${x.neg()}" } }
+
+fn save_currency(book: i64, position: i64, code: str, places: u8) needs { sql.Db } fails { Error } {
+    let _ = saved(try sql"INSERT INTO ledger_currencies (book, position, code, places) VALUES ($book, $position, $code, $places)".exec())?
+}
+
+fn revise(mut s: Store) needs { sql.Db } fails { Error } {
+    s.revision = saved(try sql"UPDATE ledger_books SET revision = revision + 1 WHERE id = ${s.id} RETURNING revision".scalar<i64>())?
+}
+
+fn empty_book() -> ledger.Book fails { Error } { damaged(try ledger.Book.new("-"))? }
+
+fn kind_text(k: ledger.Kind) -> str {
+    match k { .Asset => "asset", .Liability => "liability", .Equity => "equity", .Income => "income", .Expense => "expense" }
+}
+
+fn kind_of(s: str) -> ledger.Kind fails { Error } {
+    match s {
+        "asset" => .Asset
+        "liability" => .Liability
+        "equity" => .Equity
+        "income" => .Income
+        "expense" => .Expense
+        _ => fail Error.BadData { reason: "'$s' is not a kind of account" }
+    }
+}

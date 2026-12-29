@@ -1,0 +1,240 @@
+/// Tests `ledger.db` against a real server, which `live/run.sh` starts it with.
+///
+/// `live URL` runs the checks in an empty database. `live URL work BOOK N` posts N entries, to run
+/// several at once, and `live URL count BOOK N` checks what they left. `live URL bench N` measures.
+namespace live
+
+@derive(Copy)
+struct Results { failed: u64, passed: u64 }
+
+fn same(mut r: Results, what: str, got: str, want: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if got == want { r.passed += 1; return }
+    r.failed += 1
+    std.sys.Stdio.write_out("FAILED $what\n  got:  $got\n  want: $want\n")?
+}
+
+fn dec(s: str) -> decimal.Decimal { decimal.Decimal.parse(s) ?? decimal.Decimal.MAX }
+
+fn cents(n: u64) -> decimal.Decimal { decimal.Decimal.from_u64_scale(n, 2) ?? decimal.Decimal.MAX }
+
+fn on(month: u8, day: u8, year: i32 = 2026) -> std.time.Date {
+    std.time.Date { year, month: std.time.Month(month), day: std.time.Day(day) }
+}
+
+fn sale(amount: str) -> Vec<ledger.Line> { [ledger.debit("101", dec(amount)), ledger.credit("401", dec(amount))] }
+
+fn usd(amount: str) -> Option<ledger.Foreign> { .Some(ledger.Foreign { amount: dec(amount), currency: "USD" }) }
+
+/// Everything that a book says about itself.
+fn picture(b: ledger.Book) -> str {
+    let out = ""
+    for a in b.accounts() { out.push("${a.code} ${a.name} ${a.kind} ${a.currency ?? "-"}\n") }
+    if b.locked() is .Some(d) { out.push("locked $d\n") }
+    for id in 1..b.len() + 1 {
+        let e = b.entry(id) ?? continue
+        out.push("$id ${e.date} ${e.text} ${e.reference ?? "-"} ${e.reverses ?? 0} ${e.closing}")
+        for l in e.lines {
+            out.push(" | ${l.account} ${l.side} ${l.amount}")
+            if l.foreign is .Some(f) { out.push(" (${f.amount} ${f.currency})") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn accounts() -> Vec<ledger.Account> {
+    [
+        ledger.Account { code: "101", name: "Cash", kind: .Asset },
+        ledger.Account { code: "102", name: "Dollar account", kind: .Asset, currency: .Some("USD") },
+        ledger.Account { code: "201", name: "Suppliers", kind: .Liability },
+        ledger.Account { code: "301", name: "Capital", kind: .Equity },
+        ledger.Account { code: "304", name: "Retained 'earnings'; ñ", kind: .Equity },
+        ledger.Account { code: "401", name: "Sales", kind: .Income },
+        ledger.Account { code: "501", name: "Costs", kind: .Expense },
+    ]
+}
+
+fn shop(name: str) -> ledger.db.Store needs { sql.Db } fails { ledger.db.Error } {
+    let s = ledger.db.create(name, "MXN")?
+    s.add_currency("USD")?
+    for a in accounts() { s.add_account(a)? }
+    s
+}
+
+/// The message of the error of a post, or its id.
+fn post(mut s: ledger.db.Store, date: std.time.Date, text: str, lines: Vec<ledger.Line>, reference: Option<str> = .None) -> str needs { sql.Db } {
+    try { "${s.post(date, text, lines, reference)?}" } catch { e => std.text.show(e) }
+}
+
+fn refused(script: str) -> str needs { sql.Db } {
+    try { sql.exec_script(script)?; "done" } catch { e => std.text.show(e) }
+}
+
+fn checks(mut r: Results) needs { sql.Db, std.sys.Stdio } fails { ledger.db.Error, ledger.Error, sql.Error, std.sys.IoError } {
+    same(mut r, "first migration", "${ledger.db.migrate()?}", "1")?
+    same(mut r, "second migration", "${ledger.db.migrate()?}", "0")?
+
+    let a = shop("shop")?
+    same(mut r, "same name", try { let _ = ledger.db.create("shop", "MXN")?; "" } catch { e => std.text.show(e) }, "the book 'shop' already exists")?
+    same(mut r, "missing", try { let _ = ledger.db.open("nothing")?; "" } catch { e => std.text.show(e) }, "there is no book 'nothing'")?
+    let b = ledger.db.open("shop")?
+    same(mut r, "accounts load", picture(b.book()), picture(a.book()))?
+
+    // Two stores take turns.
+    same(mut r, "first", post(mut a, on(1, 2), "Capital", [ledger.debit("101", dec("50000")), ledger.credit("301", dec("50000"))]), "1")?
+    same(mut r, "second", post(mut b, on(1, 3), "It's a \"sale\"\n; ñ 日本", sale("1160.5"), .Some("INV-1")), "2")?
+    same(mut r, "third", post(mut a, on(1, 4), "Dollars", [ledger.debit("102", dec("18000"), usd("1000")), ledger.credit("101", dec("18000"))]), "3")?
+    same(mut r, "exchange difference", post(mut b, on(1, 31), "Dollars at 17.50", [ledger.debit("501", dec("500")), ledger.credit("102", dec("500"), usd("0"))]), "4")?
+    same(mut r, "reference used in the other store", post(mut a, on(1, 5), "Again", sale("1160.5"), .Some("INV-1")), "entry 2 already has the reference 'INV-1'")?
+    same(mut r, "unbalanced", post(mut a, on(1, 5), "Bad", [ledger.debit("101", dec("2")), ledger.credit("401", dec("1"))]), "debits minus credits is 1.00, not 0")?
+    same(mut r, "after errors", post(mut a, on(1, 5), "Good", sale("0.01")), "5")?
+    b.refresh()?
+    same(mut r, "both agree", picture(b.book()), picture(a.book()))?
+    same(mut r, "cash", "${b.book().balance("101", on(1, 31))?}", "33160.51")?
+    same(mut r, "dollars", "${b.book().foreign_balance("102", "USD", on(1, 31))?} ${b.book().balance("102", on(1, 31))?}", "1000.00 17500.00")?
+
+    // The database refuses this text after the copy in memory took the entry.
+    same(mut r, "a zero byte", post(mut a, on(1, 6), "bad \0 text", sale("7")), "the database failed: Error.Decode")?
+    same(mut r, "the copy recovers", post(mut a, on(1, 6), "Next", sale("7")), "6")?
+    same(mut r, "first day", post(mut a, on(1, 1, 1), "Year 1", sale("1")), "7")?
+    same(mut r, "last day", post(mut a, on(12, 31, 9999), "Year 9999", sale("1")), "8")?
+
+    // Changes to the settings reach the other store.
+    b.add_account(ledger.Account { code: "105", name: "Customers", kind: .Asset })?
+    same(mut r, "new account", post(mut a, on(2, 1), "On credit", [ledger.debit("105", dec("5")), ledger.credit("401", dec("5"))]), "9")?
+    a.reverse(9, on(2, 2), "Undone")?
+    b.close_account("105")?
+    same(mut r, "closed account", post(mut a, on(2, 3), "x", [ledger.debit("105", dec("5")), ledger.credit("401", dec("5"))]), "account '105' is closed")?
+    a.close(on(1, 31), "304", "Close January")?
+    a.lock(.Some(on(1, 31)))?
+    same(mut r, "locked", post(mut b, on(1, 31), "x", sale("1")), "the book is locked until 2026-01-31")?
+    same(mut r, "twice", try { "${b.reverse(9, on(2, 4), "x")?}" } catch { e => std.text.show(e) }, "entry 10 already reverses it")?
+    let c = ledger.db.open("shop")?
+    b.refresh()?
+    same(mut r, "a new copy", picture(c.book()), picture(a.book()))?
+    same(mut r, "an old copy", picture(b.book()), picture(a.book()))?
+    same(mut r, "retained", "${c.book().balance("304", on(1, 31))?}", "-668.51")?
+    c.reopen_account("105")?
+    same(mut r, "reopened account", post(mut a, on(2, 3), "Open", [ledger.debit("105", dec("5")), ledger.credit("401", dec("5"))]), "12")?
+    a.lock(.None)?
+    same(mut r, "unlocked", post(mut c, on(1, 31), "Late", sale("1")), "13")?
+
+    // Another book has its own numbers and references.
+    let other = shop("other")?
+    same(mut r, "another book", post(mut other, on(1, 1), "x", sale("1"), .Some("INV-1")), "1")?
+
+    // The server drops every connection. The retry with the same reference saves the entry once.
+    let _ = sql"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database()".exec() ?? 0
+    let _ = post(mut other, on(1, 2), "Retried", sale("2"), .Some("INV-2"))
+    let _ = post(mut other, on(1, 2), "Retried", sale("2"), .Some("INV-2"))
+    same(mut r, "after a lost connection", post(mut other, on(1, 2), "Retried", sale("2"), .Some("INV-2")), "entry 2 already has the reference 'INV-2'")?
+
+    // What another program could try with plain SQL.
+    same(mut r, "change", refused("UPDATE ledger_lines SET amount = amount * 2"), "Error.Constraint")?
+    same(mut r, "delete", refused("DELETE FROM ledger_entries WHERE id = 1"), "Error.Constraint")?
+    same(mut r, "empty", refused("TRUNCATE ledger_lines"), "Error.Constraint")?
+    same(mut r, "no lines", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 14, '2026-02-02', 'x', false)"), "Error.Constraint")?
+    same(mut r, "extra line", refused("INSERT INTO ledger_lines (book, entry, position, account, amount) VALUES (1, 1, 9, '101', 5)"), "Error.Constraint")?
+    same(mut r, "sum in SQL", sql"SELECT sum(amount) FROM ledger_lines WHERE book = 1".scalar<str>()?, "0.00")?
+    same(mut r, "balanced SQL", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 14, '2026-02-02', 'by hand', false); INSERT INTO ledger_lines (book, entry, position, account, amount) VALUES (1, 14, 0, '101', 5), (1, 14, 1, '401', -5)"), "done")?
+    a.refresh()?
+    same(mut r, "it loads", "${a.book().entry(14)?.text}", "by hand")?
+    same(mut r, "a gap", refused("INSERT INTO ledger_entries (book, id, date, text, closing) SELECT id, 7, '2026-02-02', 'x', false FROM ledger_books WHERE name = 'other'; INSERT INTO ledger_lines (book, entry, position, account, amount) SELECT id, 7, p, CASE p WHEN 0 THEN '101' ELSE '401' END, 5 - 10 * p FROM ledger_books, generate_series(0, 1) p WHERE name = 'other'"), "done")?
+    same(mut r, "it doesn't load", try { other.refresh()?; "" } catch { e => std.text.show(e) }, "the saved book is damaged: entry 7: entry 3 comes next")?
+    same(mut r, "nor later", try { other.refresh()?; "" } catch { e => std.text.show(e) }, "the saved book is damaged: entry 7: entry 3 comes next")?
+
+    random(mut r)?
+}
+
+/// Three stores make random changes to one book, and a book in memory makes the same ones.
+fn random(mut r: Results) needs { sql.Db, std.sys.Stdio } fails { ledger.db.Error, ledger.Error, std.sys.IoError } {
+    let plain = ledger.Book.new("MXN")?
+    plain.add_currency("USD")?
+    for a in accounts() { plain.add_account(a)? }
+    let stores: Vec<ledger.db.Store> = [shop("random")?, ledger.db.open("random")?, ledger.db.open("random")?]
+    let codes = ["101", "201", "301", "304", "401", "501"]
+    let rng = std.rand.seeded(20261229)
+    let agreed: u64 = 0
+    for _ in 0..600 {
+        let s: u64 = rng.below(3)
+        let date = on((rng.below(12) + 1).to_u8(), (rng.below(28) + 1).to_u8())
+        let what = rng.below(12)
+        let x = ""
+        let y = ""
+        if what == 0 {
+            let id = rng.below(plain.len() + 2)
+            x = try { "${plain.reverse(id, date, "undo")?}" } catch { e => std.text.show(e) }
+            y = try { "${stores[s].reverse(id, date, "undo")?}" } catch { e => std.text.show(e) }
+        } else if what == 1 {
+            x = try { "${plain.close(date, "304", "close")?}" } catch { e => std.text.show(e) }
+            y = try { "${stores[s].close(date, "304", "close")?}" } catch { e => std.text.show(e) }
+        } else if what == 2 {
+            let until: Option<std.time.Date> = if rng.below(3) == 0 { .Some(on(1, (rng.below(28) + 1).to_u8())) } else { .None }
+            plain.lock(until)
+            stores[s].lock(until)?
+        } else {
+            let n = rng.below(1_000_000) + 2
+            let part = rng.below(n - 1) + 1
+            let f: Option<ledger.Foreign> = .Some(ledger.Foreign { amount: cents(rng.below(5000)), currency: "USD" })
+            let lines: Vec<ledger.Line> = [ledger.debit(codes[rng.below(6)], cents(n)), ledger.credit(codes[rng.below(6)], cents(part)), ledger.credit("102", cents(n - part), f)]
+            let reference: Option<str> = if rng.below(2) == 0 { .Some("R${rng.below(200)}") } else { .None }
+            x = try { "${plain.post(date, "random", lines, reference)?}" } catch { e => std.text.show(e) }
+            y = try { "${stores[s].post(date, "random", lines, reference)?}" } catch { e => std.text.show(e) }
+        }
+        if x == y { agreed += 1 }
+    }
+    same(mut r, "random changes", "$agreed", "600")?
+    let last = ledger.db.open("random")?
+    same(mut r, "random book", picture(last.book()), picture(plain))?
+    for i in 0u64..3 {
+        stores[i].refresh()?
+        same(mut r, "random store $i", picture(stores[i].book()), picture(plain))?
+    }
+}
+
+fn ms(from: u64, to: u64) -> u64 { (to - from) / 1_000_000 }
+
+fn bench(n: u64) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { ledger.db.Error, sql.Error, std.sys.IoError } {
+    ledger.db.migrate()?
+    let s = shop("bench")?
+    let t0 = std.sys.Clock.now()
+    for i in 0u64..500 { s.post(on(1, 1), "Sale $i", sale("10"))? }
+    let t1 = std.sys.Clock.now()
+    // Written by the server itself, to have a big book soon.
+    sql.exec_script("INSERT INTO ledger_entries (book, id, date, text, closing) SELECT 1, i, DATE '2026-01-01' + (i % 365)::int, 'Sale ' || i, false FROM generate_series(501, $n) i; INSERT INTO ledger_lines (book, entry, position, account, amount) SELECT 1, i, p, CASE p WHEN 0 THEN '101' ELSE '401' END, CASE p WHEN 0 THEN 10.50 ELSE -10.50 END FROM generate_series(501, $n) i, generate_series(0, 1) p")?
+    let t2 = std.sys.Clock.now()
+    let big = ledger.db.open("bench")?
+    let t3 = std.sys.Clock.now()
+    for i in 0u64..500 { big.post(on(1, 1), "More $i", sale("10"))? }
+    let t4 = std.sys.Clock.now()
+    std.sys.Stdio.write_out("500 posts to a new book: ${ms(t0, t1)} ms\nopening ${n} entries: ${ms(t2, t3)} ms\n500 posts to that book: ${ms(t3, t4)} ms\n")?
+}
+
+pub fn main() -> u8 fails { ledger.db.Error, ledger.Error, sql.Error, pg.Error, std.Malformed, std.Overflow, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url(args[0])?)
+        provide { sql.pg.Open(config) } {
+            if args.len() == 4 && args[1] == "work" {
+                let s = ledger.db.open(args[2])?
+                for i in 0..std.num.parse_u64(args[3])? { s.post(on(3, 1), "Work $i", sale("1.25"))? }
+                return 0
+            }
+            if args.len() == 4 && args[1] == "count" {
+                let s = ledger.db.open(args[2])?
+                let got = "${s.book().len()} ${s.book().balance("101", on(12, 31))?}"
+                std.sys.Stdio.write_out("$got\n")?
+                return if got == args[3] { 0 } else { 1 }
+            }
+            if args.len() == 3 && args[1] == "bench" {
+                bench(std.num.parse_u64(args[2])?)?
+                return 0
+            }
+            let r = Results { failed: 0, passed: 0 }
+            checks(mut r)?
+            let _ = shop("busy")?
+            std.sys.Stdio.write_out("${r.passed} passed, ${r.failed} failed\n")?
+            if r.failed == 0 { 0 } else { 1 }
+        }
+    }
+}

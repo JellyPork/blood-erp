@@ -60,9 +60,40 @@ book.post(date, "Buy dollars", [
 You choose the exchange rate, and you post the differences when it changes: a line with a foreign amount
 of 0 changes what the dollars are worth and not how many there are.
 
+## Save it in PostgreSQL
+
+`ledger.db` is a second package in this repository. A `Store` has the same functions as a `Book`, and
+saves each change in one transaction:
+
+```blood
+let config = sql.pg.PoolConfig.from_pg(pg.Config.from_url("postgres://user:password@localhost/shop")?)
+provide { sql.pg.Open(config) } {
+    ledger.db.migrate()?
+    let store = ledger.db.create("My shop", "MXN")?    // later: ledger.db.open("My shop")?
+    store.add_account(ledger.Account { code: "101", name: "Cash", kind: .Asset })?
+    // ...
+    store.post(date, "Invoice 1", lines, .Some("INV-1"))?
+    store.book().trial_balance(from, to)
+}
+```
+
+- Several programs can use the same book. Their changes go one after another, and each one checks the
+  rules against everything saved so far. Call `refresh` before a report to include what others posted.
+- One database can hold many books, for example one per company.
+- Triggers refuse to change or delete entries, and to add one that doesn't balance, even from other
+  programs. A database administrator can still get around them.
+- The tables are plain: `SELECT account, sum(amount) FROM ledger_lines WHERE book = 1 GROUP BY account`
+  gives the balances. Debits are positive and credits negative.
+- Every open `Store` keeps its whole book in memory, and loads all of it again when another program
+  changes an account, a currency or the lock date.
+- Blood's PostgreSQL client uses cryptography that nobody has audited yet.
+
+`live/run.sh` tests it against a server. I have only tried PostgreSQL 18.
+
 ## Limits
 
-- The book lives in memory. To save it, store the entries yourself and post them again.
+- A `Book` lives in memory. To save it somewhere other than PostgreSQL, store what `entry` gives and put
+  it back with `restore`.
 - Amounts are never rounded: one with more decimals than its currency is an error. Round first, and use
   `Decimal.allocate` to split a total without losing a cent.
 - For each currency, all the amounts in a book can add up to 92,233,720,368,547,758.07 with two decimals.
@@ -74,6 +105,9 @@ of 0 changes what the dollars are worth and not how many there are.
 `bench/` posts 200,000 entries of two lines to 200 accounts. On my laptop that took about 70 ms, a trial
 balance about 1 ms and a balance sheet about 10 ms, with Blood 0.0.26. Run it with
 `blood run --release bench.main`.
+
+With PostgreSQL 18 on the same laptop, a post took about 2 ms, and opening a book of 100,000 entries
+about 0.2 s. `live/run.sh` measures both.
 
 If you want a program to keep your own accounts in a text file, look at
 [blood-money](https://github.com/kamn/blood-money).
