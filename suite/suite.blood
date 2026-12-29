@@ -16,6 +16,7 @@ pub fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 6, name: "sales", up: erp.sales.SCHEMA },
         sql.Migration { version: 7, name: "signin", up: erp.signin.SCHEMA },
         sql.Migration { version: 8, name: "modules", up: MODULES },
+        sql.Migration { version: 9, name: "reprice", up: erp.stock.REPRICE },
     ]
 }
 

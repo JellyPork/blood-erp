@@ -160,12 +160,27 @@ pub fn send_back(mut books: erp.accounting.Accounting, s: erp.Session, receipt: 
     })?
 }
 
-/// Records the bill of a supplier for everything of an order that was received and not billed yet. Its net
-/// amount is what those receipts cost, and `tax` is what the paper says. `reference` is the number that
-/// the supplier gave it, which can't come twice. It returns our own number. It needs [[BILL]].
-pub fn bill(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, reference: str, date: std.time.Date, due: std.time.Date, tax: decimal.Decimal) -> i64
-    needs { sql.Db } fails { Error }
-{
+/// What a supplier's bill charges for one line of the order, before tax.
+@derive(Copy)
+pub struct Charge {
+    pub line: u64,
+    /// It has to be all that was received of the line and has no bill, so that nothing that arrived in the
+    /// meantime gets into the amount.
+    pub quantity: decimal.Decimal,
+    pub amount: decimal.Decimal,
+}
+
+struct Difference { line: Unbilled, amount: decimal.Decimal, date: std.time.Date }
+
+/// Records the bill of a supplier for everything of an order that was received and not billed yet. `charges`
+/// has what the paper charges for each of those lines, or is empty if that is what they cost in the order. A
+/// difference corrects the cost of the goods, with [[erp.stock.reprice]]. `tax` is what the paper says.
+/// `reference` is the number that the supplier gave it, which can't come twice. It returns our own number.
+/// It needs [[BILL]].
+pub fn bill(
+    mut books: erp.accounting.Accounting, s: erp.Session, order: i64, reference: str, date: std.time.Date, due: std.time.Date,
+    tax: decimal.Decimal, charges: Vec<Charge>,
+) -> i64 needs { sql.Db } fails { Error } {
     if reference.is_empty() { fail Error.Refused { reason: "write the number of the supplier's bill" } }
     if due < date { fail Error.Refused { reason: "a bill can't be due before its date" } }
     act(s, BILL, |tx: u64| -> i64 {
@@ -174,25 +189,65 @@ pub fn bill(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, re
             let o = open_order(s, order)?
             let owed_tax = money(tax, set.places)?
             if owed_tax.is_negative() { fail Error.Refused { reason: "the tax can't be negative" } }
-            let net = number(saved(try sql"SELECT coalesce(sum(m.value), 0) FROM purchases_receipts r JOIN erp_stock_moves m ON m.id = r.move WHERE r.order_id = $o AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move)".scalar<str>())?)?
-            if net.is_zero() { fail Error.Refused { reason: "order $order has nothing received to bill" } }
-            let total = net.checked_add(owed_tax) catch { _ => fail Error.Refused { reason: "the amounts are too large" } }
+            let waiting = unbilled_of(o)?
+            if waiting.is_empty() { fail Error.Refused { reason: "order $order has nothing received to bill" } }
+            for i in 0..charges.len() {
+                let line = charges[i].line
+                let known = false
+                for w in waiting { if w.position.to_u64() == line { known = true } }
+                for j in 0..i { if charges[j].line == line { known = false } }
+                if !known { fail Error.BadLine { line, reason: "it has nothing to bill, or came twice" } }
+            }
+            let net = decimal.Decimal.ZERO
+            let changes: Vec<Difference> = []
+            for w in waiting {
+                let line = w.position.to_u64()
+                let cost = number(w.cost)?
+                let amount = cost
+                if !charges.is_empty() {
+                    let found: Option<Charge> = .None
+                    for c in charges { if c.line == line { found = .Some(c) } }
+                    let .Some(c) = found else { fail Error.BadLine { line, reason: "${w.quantity} received: say what the bill charges for them" } }
+                    if c.quantity != number(w.quantity)? { fail Error.BadLine { line, reason: "${w.quantity} received without a bill, not ${c.quantity}" } }
+                    amount = money(c.amount, set.places)?
+                    if amount.is_negative() { fail Error.BadLine { line, reason: "the amount can't be negative" } }
+                }
+                net = plus(net, amount)?
+                let change = amount.checked_sub(cost) catch { _ => fail Error.Refused { reason: "the amounts are too large" } }
+                if change.is_zero() { continue }
+                // The value can't change before the goods came.
+                let came = std.time.parse_date(w.last) catch { _ => fail Error.Core { cause: .Database { cause: .Decode } } }
+                changes.push(Difference { line: w.clone(), amount: change, date: if came > date { came } else { date } })
+            }
+            let total = plus(net, owed_tax)?
+            if total.is_zero() { fail Error.Refused { reason: "a bill can't be for 0" } }
+            // Stock goes before the book, in the order of its locks.
+            for x in changes { stocked(try erp.stock.reprice(mut books, s, x.date, x.line.product, number(x.line.quantity)?, x.amount, BILL))? }
             let received = stocked(try erp.stock.accounts(s))?.received
             let number = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM purchases_bills WHERE company = ${s.company()}".scalar<i64>())?
-            let lines: Vec<ledger.Line> = [ledger.debit(received, net)]
+            let lines: Vec<ledger.Line> = []
+            if !net.is_zero() { lines.push(ledger.debit(received, net)) }
             if !owed_tax.is_zero() { lines.push(ledger.debit(set.tax, owed_tax)) }
             lines.push(ledger.credit(set.payable, total))
             let entry = posted(try books.post(s, date, "Supplier bill $reference", lines, .None, BILL))?
             let made = try sql"INSERT INTO purchases_bills (company, number, order_id, supplier, reference, date, due, net, tax, total, entry) SELECT ${s.company()}, $number, id, supplier, $reference, ${"$date"}, ${"$due"}, ${"$net"}, ${"$owed_tax"}, ${"$total"}, $entry FROM purchases_orders WHERE id = $o RETURNING id".scalar<i64>()
             if made is .Err(cause) && cause is .UniqueViolation { fail Error.Refused { reason: "this supplier already has a bill '$reference'" } }
             let id = saved(move made)?
+            for x in changes {
+                let _ = saved(try sql"INSERT INTO purchases_differences (bill, position, date, quantity, amount) VALUES ($id, ${x.line.position}, ${"${x.date}"}, ${x.line.quantity}, ${"${x.amount}"})".exec())?
+            }
             let _ = saved(try sql"UPDATE purchases_receipts r SET bill = $id WHERE r.order_id = $o AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move)".exec())?
             number
         }
     })?
 }
 
-/// Takes a bill without payments back, so that its receipts can be billed again. It needs [[BILL]].
+@derive(sql.Row)
+struct ChangeRow { product: str, quantity: str, back: str, date: str }
+
+/// Takes a bill without payments back, so that its receipts can be billed again. What it changed in the cost
+/// of the goods goes back too, split by what is there now: the part for units sold since goes to the cost
+/// of what is sold. It needs [[BILL]].
 pub fn void(mut books: erp.accounting.Accounting, s: erp.Session, bill: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
     act(s, BILL, |tx: u64| -> () {
         provide { sql.InTx(tx) } {
@@ -200,6 +255,12 @@ pub fn void(mut books: erp.accounting.Accounting, s: erp.Session, bill: i64, dat
             let b = find_bill(s, bill)?
             if b.voided { fail Error.Refused { reason: "bill $bill was already taken back" } }
             if !number(b.paid)?.is_zero() { fail Error.Refused { reason: "bill $bill has payments: take them back first" } }
+            // greatest: the value goes back no earlier than it changed.
+            let changes = saved(try sql"SELECT p.code AS product, d.quantity, -d.amount AS back, to_char(greatest(d.date, CAST(${"$date"} AS DATE)), 'YYYY-MM-DD') AS date FROM purchases_differences d JOIN purchases_bills b ON b.id = d.bill JOIN purchases_lines l ON l.order_id = b.order_id AND l.position = d.position JOIN erp_products p ON p.id = l.product WHERE d.bill = ${b.id} ORDER BY d.position".query_as<ChangeRow>())?
+            for x in changes {
+                let day = std.time.parse_date(x.date) catch { _ => fail Error.Core { cause: .Database { cause: .Decode } } }
+                stocked(try erp.stock.reprice(mut books, s, day, x.product, number(x.quantity)?, number(x.back)?, BILL))?
+            }
             let entry = posted(try books.reverse(s, b.entry, date, "Supplier bill taken back", BILL))?
             let _ = saved(try sql"UPDATE purchases_bills SET voided = $entry WHERE id = ${b.id}".exec())?
             let _ = saved(try sql"UPDATE purchases_receipts SET bill = NULL WHERE bill = ${b.id}".exec())?
@@ -292,6 +353,10 @@ fn find_bill(s: erp.Session, bill: i64) -> BillRow needs { sql.Db } fails { Erro
     let row = saved(try sql"SELECT b.id, b.entry, b.voided IS NOT NULL AS voided, p.paid, b.total - p.paid AS owed FROM purchases_bills b CROSS JOIN LATERAL (SELECT coalesce(sum(amount), 0) AS paid FROM purchases_payments WHERE bill = b.id) p WHERE b.company = ${s.company()} AND b.number = $bill".query_opt<BillRow>())?
     let .Some(b) = row else { fail Error.Missing { what: "bill $bill" } }
     b
+}
+
+fn plus(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    a.checked_add(b) catch { _ => fail Error.Refused { reason: "the amounts are too large" } }
 }
 
 fn fits(x: decimal.Decimal, places: u8) -> bool {

@@ -32,7 +32,7 @@ fn supplier_balances(mut books: erp.accounting.Accounting, s: erp.Session) -> st
 fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     fails { erp.Error, erp.accounting.Error, erp.stock.Error, erp.contacts.Error, erp.purchases.Error, erp.suite.ModuleError, std.sys.IoError }
 {
-    erp.suite.migrate_module("purchases", [erp.purchases.SCHEMA])?
+    erp.suite.migrate_module("purchases", [erp.purchases.SCHEMA, erp.purchases.DIFFERENCES])?
     let (s, books) = company(ana, "Buyer")?
     for (code, kind) in [("102", ledger.Kind.Asset), ("118", ledger.Kind.Asset), ("202", ledger.Kind.Liability)] {
         books.add_account(s, ledger.Account { code: code.clone(), name: code.clone(), kind })?
@@ -52,14 +52,14 @@ fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     same(mut r, "receive too many", bought(try erp.purchases.receive(mut books, s, n, on(1, 2), "A", some(1, "3"))), "line 1: only 2 left")?
     same(mut r, "cancel one with goods", bought(try erp.purchases.cancel(s, n)), "order $n has goods: send them back first")?
     same(mut r, "one of three", supplier_balances(mut books, s)?, "33.34 -33.34 0.00 0.00 0.00 ")?
-    let b = erp.purchases.bill(mut books, s, n, "F-1", on(1, 3), on(2, 3), dec("5.33"))?
+    let b = erp.purchases.bill(mut books, s, n, "F-1", on(1, 3), on(2, 3), dec("5.33"), [])?
     same(mut r, "billed", supplier_balances(mut books, s)?, "33.34 0.00 5.33 -38.67 0.00 ")?
-    same(mut r, "nothing more to bill", bought(try erp.purchases.bill(mut books, s, n, "F-2", on(1, 3), on(2, 3), dec("0"))), "order $n has nothing received to bill")?
+    same(mut r, "nothing more to bill", bought(try erp.purchases.bill(mut books, s, n, "F-2", on(1, 3), on(2, 3), dec("0"), [])), "order $n has nothing received to bill")?
     same(mut r, "send back a billed one", bought(try erp.purchases.send_back(mut books, s, first, on(1, 4))), "receipt $first is in a bill: take the bill back first")?
     erp.purchases.receive(mut books, s, n, on(1, 5), "A", some(1, "1"))?
     erp.purchases.receive(mut books, s, n, on(1, 5), "A", some(1, "1"))?
     same(mut r, "the whole costs what it should", supplier_balances(mut books, s)?, "100.01 -66.67 5.33 -38.67 0.00 ")?
-    same(mut r, "the same paper twice", bought(try erp.purchases.bill(mut books, s, n, "F-1", on(1, 5), on(2, 5), dec("0"))), "this supplier already has a bill 'F-1'")?
+    same(mut r, "the same paper twice", bought(try erp.purchases.bill(mut books, s, n, "F-1", on(1, 5), on(2, 5), dec("0"), [])), "this supplier already has a bill 'F-1'")?
     same(mut r, "which posts nothing", supplier_balances(mut books, s)?, "100.01 -66.67 5.33 -38.67 0.00 ")?
 
     same(mut r, "pay a supplier too much", bought(try erp.purchases.pay(mut books, s, b, on(1, 6), dec("38.68"), "102")), "bill $b owes only 38.67")?
@@ -73,7 +73,7 @@ fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     same(mut r, "pay a void one", bought(try erp.purchases.pay(mut books, s, b, on(1, 7), dec("1"), "102")), "bill $b was taken back")?
     erp.purchases.send_back(mut books, s, first, on(1, 8))?
     same(mut r, "sent back", supplier_balances(mut books, s)?, "66.67 -66.67 0.00 0.00 0.00 ")?
-    let all = erp.purchases.bill(mut books, s, n, "F-1", on(1, 9), on(1, 9), dec("10.67"))?
+    let all = erp.purchases.bill(mut books, s, n, "F-1", on(1, 9), on(1, 9), dec("10.67"), [])?
     same(mut r, "bill the rest with the same number", "${erp.purchases.bills(s, .None, .Some(all))?[0].total} ${supplier_balances(mut books, s)?}", "77.34 66.67 0.00 10.67 -77.34 0.00 ")?
     same(mut r, "lists", "${erp.purchases.orders(s)?[0].to_receive} ${erp.purchases.orders(s)?[0].to_bill} ${erp.purchases.lines(s, n)?[0].left} ${erp.purchases.receipts(s, n)?.len()} ${erp.purchases.payments(s, b)?.len()}", "true false 1 3 2")?
 
@@ -86,7 +86,7 @@ fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     same(mut r, "buyer cancels", bought(try erp.purchases.cancel(gil, empty)), "ok")?
     same(mut r, "receive a cancelled one", bought(try erp.purchases.receive(mut books, s, empty, on(2, 1), "A", some(1, "1"))), "order $empty is cancelled")?
     same(mut r, "buyer receives", bought(try erp.purchases.receive(mut books, gil, n, on(2, 1), "A", some(1, "1"))), "you need the permission 'stock.move'")?
-    same(mut r, "buyer bills", bought(try erp.purchases.bill(mut books, gil, n, "F-9", on(2, 1), on(2, 1), dec("0"))), "you need the permission 'purchases.bill'")?
+    same(mut r, "buyer bills", bought(try erp.purchases.bill(mut books, gil, n, "F-9", on(2, 1), on(2, 1), dec("0"), [])), "you need the permission 'purchases.bill'")?
     same(mut r, "buyer pays", bought(try erp.purchases.pay(mut books, gil, all, on(2, 1), dec("1"), "102")), "you need the permission 'purchases.pay'")?
     same(mut r, "buyer chooses accounts", bought(try erp.purchases.configure(books, gil, "202", "118")), "you need the permission 'purchases.settings'")?
     let west = erp.enter("ana", "West")?
@@ -98,4 +98,77 @@ fn purchases(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     same(mut r, "receipt elsewhere", bought(try erp.purchases.send_back(mut west_books, west, first, on(2, 1))), "there is no receipt $first")?
     same(mut r, "supplier elsewhere", bought(try erp.purchases.order(west, supplier, on(2, 1), nails("1", "1"))), "there is no active supplier $supplier")?
     same(mut r, "nothing to see elsewhere", "${erp.purchases.orders(west)?.len()} ${erp.purchases.bills(west)?.len()} ${erp.purchases.lines(west, n)?.len()} ${erp.purchases.receipts(west, n)?.len()} ${erp.purchases.payments(west, b)?.len()}", "0 0 0 0 0")?
+}
+
+fn charge(line: u64, quantity: str, amount: str) -> erp.purchases.Charge { erp.purchases.Charge { line, quantity: dec(quantity), amount: dec(amount) } }
+
+/// Balances of stock, goods received, owed to suppliers and cost of sales, and what the stock report says.
+fn costs(mut books: erp.accounting.Accounting, s: erp.Session) -> str needs { sql.Db } fails { erp.accounting.Error, erp.stock.Error } {
+    let out = ""
+    for code in ["115", "201", "202", "501"] { out.push("${books.read(s)?.balance(code, on(12, 31)) ?? dec("-1")} ") }
+    for x in erp.stock.report(s, on(12, 31))? { out.push("| ${x.product} ${x.quantity} ${x.value} ") }
+    out
+}
+
+/// Bills that charge something else than the order.
+fn prices(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
+    fails { erp.Error, erp.accounting.Error, erp.stock.Error, erp.contacts.Error, erp.purchases.Error, std.sys.IoError }
+{
+    let (s, books) = company(ana, "Prices")?
+    for (code, kind) in [("118", ledger.Kind.Asset), ("202", ledger.Kind.Liability)] { books.add_account(s, ledger.Account { code: code.clone(), name: code.clone(), kind })? }
+    erp.purchases.configure(books, s, "202", "118")?
+    for code in ["NAIL", "SCREW"] { erp.stock.add_product(s, erp.stock.Product { code: code.clone(), name: code.clone(), unit: "piece" })? }
+    let supplier = erp.contacts.add(s, erp.contacts.Contact { name: "Acme", supplier: true })?
+    let zero = dec("0")
+
+    let n = erp.purchases.order(s, supplier, on(1, 1), nails("10", "10"))?
+    erp.purchases.receive(mut books, s, n, on(1, 5), "A", some(1, "7"))?
+    erp.purchases.receive(mut books, s, n, on(1, 6), "B", some(1, "3"))?
+    erp.stock.issue(mut books, s, on(1, 7), "NAIL", "A", dec("4"))?
+    same(mut r, "charge for other than what came", bought(try erp.purchases.bill(mut books, s, n, "P-1", on(1, 1), on(1, 9), zero, [charge(1, "7", "80")])), "line 1: 10 received without a bill, not 7")?
+    same(mut r, "charge for a line that isn't there", bought(try erp.purchases.bill(mut books, s, n, "P-1", on(1, 1), on(1, 9), zero, [charge(2, "1", "80")])), "line 2: it has nothing to bill, or came twice")?
+    same(mut r, "charge a line twice", bought(try erp.purchases.bill(mut books, s, n, "P-1", on(1, 1), on(1, 9), zero, [charge(1, "10", "80"), charge(1, "10", "80")])), "line 1: it has nothing to bill, or came twice")?
+    same(mut r, "charge less than 0", bought(try erp.purchases.bill(mut books, s, n, "P-1", on(1, 1), on(1, 9), zero, [charge(1, "10", "-1")])), "line 1: the amount can't be negative")?
+    same(mut r, "a bill for nothing", bought(try erp.purchases.bill(mut books, s, n, "P-1", on(1, 1), on(1, 9), zero, [charge(1, "10", "0")])), "a bill can't be for 0")?
+    same(mut r, "none of that did anything", costs(mut books, s)?, "60.00 -100.00 0.00 40.00 | NAIL 6 60.00 ")?
+
+    // Somebody who can bill and not touch stock. 12 more: 6 of 10 are there, so 7.20 and 4.80.
+    ana.set_role("Biller", ["purchases.read", "purchases.bill"])?
+    ana.add_user("hugo", "Hugo")?
+    ana.grant("hugo", "Biller", .Some("Prices"))?
+    let hugo = erp.enter("hugo", "Prices")?
+    let more = erp.purchases.bill(mut books, hugo, n, "P-1", on(1, 1), on(1, 9), zero, [charge(1, "10", "112")])?
+    same(mut r, "it charges more", costs(mut books, s)?, "67.20 0.00 -112.00 44.80 | NAIL 6 67.20 ")?
+    same(mut r, "no value before the goods", "${erp.stock.report(s, on(1, 4))?.len()}", "0")?
+    same(mut r, "what was different", "${erp.purchases.differences(s, more)?[0].product} ${erp.purchases.differences(s, more)?[0].amount}", "NAIL 12.00")?
+    let last = erp.stock.moves(s, "NAIL")?[0].clone()
+    same(mut r, "the move", "${last.kind} ${last.quantity} ${last.value} ${last.date}", "price 0 7.20 2026-01-06")?
+    same(mut r, "reverse only the price", match try erp.stock.reverse(mut books, s, last.id, on(2, 1)) { .Ok(_) => "ok", .Err(e) => "$e" }, "move ${last.id} is a change of price: change the price again instead")?
+    erp.purchases.void(mut books, hugo, more, on(1, 9))?
+    same(mut r, "taken back", costs(mut books, s)?, "60.00 -100.00 0.00 40.00 | NAIL 6 60.00 ")?
+    let less = erp.purchases.bill(mut books, s, n, "P-1", on(1, 9), on(1, 9), zero, [charge(1, "10", "90")])?
+    same(mut r, "it charges less", costs(mut books, s)?, "54.00 0.00 -90.00 36.00 | NAIL 6 54.00 ")?
+    erp.stock.issue(mut books, s, on(1, 10), "NAIL", "A", dec("3"))?
+    erp.stock.issue(mut books, s, on(1, 10), "NAIL", "B", dec("3"))?
+    erp.purchases.void(mut books, s, less, on(1, 11))?
+    same(mut r, "taken back when all is sold", costs(mut books, s)?, "0.00 -100.00 0.00 100.00 ")?
+    erp.purchases.bill(mut books, s, n, "P-1", on(1, 11), on(1, 11), zero, [charge(1, "10", "112")])?
+    same(mut r, "charge more when all is sold", costs(mut books, s)?, "0.00 0.00 -112.00 112.00 ")?
+
+    // 10 at 1 and 10 at 10, 15 sold at 5.50: 5 are left for 27.50. The bill says 90 less for the second 10,
+    // and half of that is more than what is left.
+    let cheap = erp.purchases.order(s, supplier, on(2, 1), [erp.purchases.Line { product: "SCREW", quantity: dec("10"), price: dec("1") }])?
+    erp.purchases.receive(mut books, s, cheap, on(2, 1), "A", some(1, "10"))?
+    erp.purchases.bill(mut books, s, cheap, "P-2", on(2, 1), on(2, 1), zero, [])?
+    let dear = erp.purchases.order(s, supplier, on(2, 2), [
+        erp.purchases.Line { product: "SCREW", quantity: dec("10"), price: dec("10") }, erp.purchases.Line { product: "NAIL", quantity: dec("1"), price: dec("5") },
+    ])?
+    erp.purchases.receive(mut books, s, dear, on(2, 2), "A", [some(1, "10")[0], some(2, "1")[0]])?
+    erp.stock.issue(mut books, s, on(2, 3), "SCREW", "A", dec("15"))?
+    same(mut r, "before the third bill", costs(mut books, s)?, "32.50 -105.00 -122.00 194.50 | NAIL 1 5.00 | SCREW 5 27.50 ")?
+    same(mut r, "leave a line out", bought(try erp.purchases.bill(mut books, s, dear, "P-3", on(2, 4), on(2, 4), zero, [charge(1, "10", "10")])), "line 2: 1 received: say what the bill charges for them")?
+    same(mut r, "the same paper with other prices", bought(try erp.purchases.bill(mut books, s, dear, "P-2", on(2, 4), on(2, 4), zero, [charge(1, "10", "10"), charge(2, "1", "5")])), "this supplier already has a bill 'P-2'")?
+    same(mut r, "changes no cost", costs(mut books, s)?, "32.50 -105.00 -122.00 194.50 | NAIL 1 5.00 | SCREW 5 27.50 ")?
+    erp.purchases.bill(mut books, s, dear, "P-3", on(2, 4), on(2, 4), zero, [charge(1, "10", "10"), charge(2, "1", "5")])?
+    same(mut r, "no value under 0", costs(mut books, s)?, "5.00 0.00 -137.00 132.00 | NAIL 1 5.00 | SCREW 5 0.00 ")?
 }

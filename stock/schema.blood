@@ -75,3 +75,17 @@ SELECT erp_track('erp_products');
 SELECT erp_track('erp_warehouses');
 SELECT erp_track('erp_stock_moves');
 "#
+
+/// Lets a move change only the value of a product. It has no quantity and no warehouse, and its value can be
+/// negative.
+pub const REPRICE: str = r#"
+ALTER TABLE erp_stock_moves
+    DROP CONSTRAINT erp_stock_moves_kind_check,
+    DROP CONSTRAINT erp_stock_moves_quantity_check,
+    DROP CONSTRAINT erp_stock_moves_value_check,
+    DROP CONSTRAINT erp_stock_moves_check,
+    ADD CONSTRAINT erp_stock_moves_kind_check CHECK (kind IN ('receipt', 'issue', 'transfer', 'count', 'price')),
+    ADD CONSTRAINT erp_stock_moves_shape_check CHECK (CASE WHEN kind = 'price'
+        THEN quantity = 0 AND value <> 0 AND source IS NULL AND destination IS NULL AND reverses IS NULL
+        ELSE quantity > 0 AND value >= 0 AND (source IS NOT NULL OR destination IS NOT NULL) END);
+"#

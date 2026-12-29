@@ -222,6 +222,35 @@ pub fn count(
     })?
 }
 
+/// Corrects what `quantity` units that came in cost, by `difference` in all, which can be negative. The part
+/// for the units that are still there changes the value of the product. The part for those that are gone
+/// goes to the cost of what is sold, and so does what would leave a value under 0. The other side is the
+/// account of receipts. `permission` is the one of the module that calls it, such as the one to record bills.
+pub fn reprice(
+    mut books: erp.accounting.Accounting, s: erp.Session, date: std.time.Date, product: str,
+    quantity: decimal.Decimal, difference: decimal.Decimal, permission: str,
+) needs { sql.Db } fails { Error } {
+    act(s, permission, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let a = hold(s)?
+            let p = find_product(s, product)?
+            check_quantity(p, quantity)?
+            let all = money(books, difference)?
+            if all.is_zero() { fail Error.BadMove { reason: "there is no difference" } }
+            let q = "$quantity"
+            let kept = number(saved(try sql"SELECT greatest(round(CAST(${"$all"} AS NUMERIC) * least(quantity, CAST($q AS NUMERIC)) / CAST($q AS NUMERIC), CAST(${books.places()} AS INT)), -value) FROM erp_stock_values WHERE product = ${p.id}".scalar<str>())?)?
+            let gone = minus(all, kept)?
+            let lines: Vec<ledger.Line> = []
+            for (account, x) in [(a.stock.clone(), kept), (a.cost.clone(), gone), (a.received.clone(), minus(decimal.Decimal.ZERO, all)?)] {
+                if x.is_positive() { lines.push(ledger.debit(account, x)) }
+                if x.is_negative() { lines.push(ledger.credit(account, minus(decimal.Decimal.ZERO, x)?)) }
+            }
+            let entry = posted(try books.post(s, date, "Change of the cost of $quantity ${p.unit} of $product", lines, .None, permission))?
+            if !kept.is_zero() { let _ = save(s, p, "price", date, .None, .None, decimal.Decimal.ZERO, kept, .None, .None, .Some(entry))? }
+        }
+    })?
+}
+
 /// Undoes a move with the opposite one, for the same quantity and the same value. It fails if the goods
 /// aren't there any more, or if taking out their original cost leaves a value that makes no sense. It
 /// returns the id of the new move. It needs [[ADJUST]].
@@ -231,6 +260,7 @@ pub fn reverse(mut books: erp.accounting.Accounting, s: erp.Session, id: i64, da
             let _ = hold(s)?
             let found = saved(try sql"SELECT m.kind, p.code AS product, m.source, m.destination, m.quantity, m.value, m.entry, EXISTS (SELECT 1 FROM erp_stock_moves r WHERE r.reverses = m.id) AS undone, m.date > ${"$date"} AS later, m.reverses IS NOT NULL AS reversal FROM erp_stock_moves m JOIN erp_products p ON p.id = m.product WHERE m.company = ${s.company()} AND m.id = $id".query_opt<MoveRow>())?
             let .Some(m) = found else { fail Error.NoMove { id } }
+            if m.kind == "price" { fail Error.BadMove { reason: "move $id is a change of price: change the price again instead" } }
             if m.undone { fail Error.BadMove { reason: "move $id was already reversed" } }
             if m.reversal { fail Error.BadMove { reason: "move $id is a reversal: make the move again instead" } }
             if m.later { fail Error.BadMove { reason: "a reversal can't come before its move" } }

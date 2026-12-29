@@ -41,9 +41,9 @@ pub fn report(s: erp.Session, date: std.time.Date) -> Vec<Valued> needs { sql.Db
 pub struct Moved {
     pub id: i64,
     pub date: str,
-    /// `receipt`, `issue`, `transfer` or `count`.
+    /// `receipt`, `issue`, `transfer`, `count`, or `price` for a [[reprice]].
     pub kind: str,
-    /// Warehouse codes. A receipt has no `source`, and an issue no `destination`.
+    /// Warehouse codes. A receipt has no `source`, an issue no `destination`, and a price neither.
     pub source: Option<str>,
     pub destination: Option<str>,
     pub quantity: str,

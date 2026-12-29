@@ -165,7 +165,7 @@ pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error,
                 return 0
             }
             let r = Results { failed: 0, passed: 0 }
-            same(mut r, "migrations", "${erp.suite.migrate()?} ${erp.suite.migrate()?}", "8 0")?
+            same(mut r, "migrations", "${erp.suite.migrate()?} ${erp.suite.migrate()?}", "9 0")?
             let ana = users(mut r)?
             books(mut r, ana)?
             history(mut r, ana)?
@@ -177,6 +177,7 @@ pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error,
             signing_in(mut r, ana)?
             modules(mut r)?
             purchases(mut r, ana)?
+            prices(mut r, ana)?
             busy(ana)?
             std.sys.Stdio.write_out("${r.passed} passed, ${r.failed} failed\n")?
             if r.failed == 0 { 0 } else { 1 }

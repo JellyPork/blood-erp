@@ -14,7 +14,7 @@ pub layer Module: erp.web.Modules needs { erp.web.Modules, sql.Db } {
                 (READ, "see orders to suppliers and their bills"), (ORDER, "write and cancel orders to suppliers"), (BILL, "record supplier bills")
                 (PAY, "pay suppliers"), (SETTINGS, "choose accounts for purchases")
             ]
-            steps: [SCHEMA]
+            steps: [SCHEMA, DIFFERENCES]
         })
         out
     }
@@ -49,7 +49,7 @@ pub layer Module: erp.web.Modules needs { erp.web.Modules, sql.Db } {
             "order receive" => { let _ = erp.web.ok(try receive(mut books, p.s, n, date, erp.web.field(form, "warehouse"), parts(form)?))? }
             "order back" => erp.web.ok(try send_back(mut books, p.s, erp.web.number_of(erp.web.field(form, "receipt"))?, date))?
             "order bill" => {
-                let made = erp.web.ok(try bill(mut books, p.s, n, erp.web.field(form, "reference"), date, erp.web.day_of(erp.web.field(form, "due"))?, erp.web.decimal_of(erp.web.field(form, "tax"), "the tax")?))?
+                let made = erp.web.ok(try bill(mut books, p.s, n, erp.web.field(form, "reference"), date, erp.web.day_of(erp.web.field(form, "due"))?, erp.web.decimal_of(erp.web.field(form, "tax"), "the tax")?, charges(form)?))?
                 return .Go { to: "/m/purchases/bill/$made" }
             }
             "bill pay" => { let _ = erp.web.ok(try pay(mut books, p.s, n, date, erp.web.decimal_of(erp.web.field(form, "amount"), "the amount")?, erp.web.field(form, "account")))? }
@@ -67,6 +67,16 @@ fn parts(form: Vec<(str, str)>) -> Vec<Part> fails { erp.web.Problem } {
         if !key.starts_with("q") || value.trim().is_empty() { continue }
         let quantity = erp.web.decimal_of(value, "the quantity")?
         if !quantity.is_zero() { out.push(Part { line: erp.web.number_of(key[1..key.len()])?.to_u64(), quantity }) }
+    }
+    out
+}
+
+fn charges(form: Vec<(str, str)>) -> Vec<Charge> fails { erp.web.Problem } {
+    let out: Vec<Charge> = []
+    for (key, value) in form {
+        if !key.starts_with("charge") { continue }
+        let line = key[6..key.len()]
+        out.push(Charge { line: erp.web.number_of(line)?.to_u64(), quantity: erp.web.decimal_of(erp.web.field(form, "count$line"), "the quantity")?, amount: erp.web.decimal_of(value, "the amount of line $line")? })
     }
     out
 }
@@ -156,7 +166,11 @@ fn order_page(p: erp.web.Page, n: i64) -> (str, html.Html) needs { sql.Db } fail
         forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/order/$n/receive\">${erp.web.ticket(p)}<h2>Receive</h2><div class=\"fields\">$left<label>Into<select name=\"warehouse\">$places</select></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Receive</button></form>")
     }
     if o.to_bill && erp.web.may(p, BILL)? {
-        forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/order/$n/bill\">${erp.web.ticket(p)}<h2>Record the supplier's bill</h2><p class=\"note\">It covers everything received that has no bill yet.</p><div class=\"fields\"><label>Its number<input name=\"reference\" required></label><label>Tax on it<input class=\"n\" name=\"tax\" value=\"0\" inputmode=\"decimal\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label><label>Due<input type=\"date\" name=\"due\" value=\"$day\" required></label></div><button>Record bill</button></form>")
+        let amounts: Vec<html.Html> = []
+        for u in erp.web.ok(try unbilled(p.s, n))? {
+            amounts.push(html"<label>${u.name}, ${u.quantity}<input class=\"n\" name=\"charge${u.position}\" value=\"${u.cost}\" inputmode=\"decimal\" required></label>${erp.web.hidden("count${u.position}", u.quantity)}")
+        }
+        forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/order/$n/bill\">${erp.web.ticket(p)}<h2>Record the supplier's bill</h2><p class=\"note\">It covers everything received that has no bill yet. If the paper charges another amount before tax, change it here: the cost of the goods follows.</p><div class=\"fields\">$amounts</div><div class=\"fields\"><label>Its number<input name=\"reference\" required></label><label>Tax on it<input class=\"n\" name=\"tax\" value=\"0\" inputmode=\"decimal\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label><label>Due<input type=\"date\" name=\"due\" value=\"$day\" required></label></div><button>Record bill</button></form>")
     }
     if untouched && !o.cancelled && erp.web.may(p, ORDER)? { forms.push(html"<form method=\"post\" action=\"/m/purchases/order/$n/cancel\">${erp.web.ticket(p)}<button class=\"plain\">Cancel order</button></form>") }
     let can_return = erp.web.may(p, erp.stock.ADJUST)?
@@ -188,6 +202,9 @@ fn bill_page(p: erp.web.Page, n: i64) -> (str, html.Html) needs { sql.Db } fails
         paid.push(html"<tr><td>${x.date}</td><td class=\"n\">${x.amount}</td><td>${x.account}</td><td>$end</td></tr>")
     }
     let table = if paid.is_empty() { html.Html.empty() } else { html"<h2>Payments</h2><div class=\"wide\"><table><thead><tr><th>Date</th><th class=\"n\">Amount</th><th>Account</th><th></th></tr></thead><tbody>$paid</tbody></table></div>" }
+    let changed: Vec<html.Html> = []
+    for x in erp.web.ok(try differences(p.s, n))? { changed.push(html"<tr><td>${x.product}</td><td class=\"n\">${x.quantity}</td><td class=\"n\">${x.amount}</td></tr>") }
+    let other = if changed.is_empty() { html.Html.empty() } else { html"<h2>Different from the order</h2><div class=\"wide\"><table><thead><tr><th>Product</th><th class=\"n\">Quantity</th><th class=\"n\">Difference</th></tr></thead><tbody>$changed</tbody></table></div>" }
     let forms: Vec<html.Html> = []
     if pays && !erp.web.decimal_of(b.owed, "it")?.is_zero() {
         forms.push(html"<form class=\"card\" method=\"post\" action=\"/m/purchases/bill/$n/pay\">${erp.web.ticket(p)}<h2>Record a payment</h2><div class=\"fields\"><label>Amount<input class=\"n\" name=\"amount\" value=\"${b.owed}\" inputmode=\"decimal\" required></label><label>From account<input name=\"account\" value=\"102\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Record payment</button></form>")
@@ -197,6 +214,6 @@ fn bill_page(p: erp.web.Page, n: i64) -> (str, html.Html) needs { sql.Db } fails
     ("Bill ${b.reference} of ${b.supplier}", html"""
     <p>$state${b.date}, due ${b.due}. From <a href="/m/purchases/order/${b.order}">order ${b.order}</a>.</p>
     <dl class="sums"><dt>Net</dt><dd>${b.net}</dd><dt>Tax</dt><dd>${b.tax}</dd><dt>Total</dt><dd><strong>${b.total}</strong></dd><dt>Owed</dt><dd>${b.owed}</dd></dl>
-    $forms$table
+    $other$forms$table
     """)
 }

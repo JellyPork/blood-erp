@@ -112,8 +112,12 @@ Stock counts, transfers and changes to quotes need the packages.
 ## Purchases
 
 - An order to a supplier is received in parts, into a warehouse. The goods are worth the price of the order.
-- The supplier's bill covers what was received and has no bill yet. You type the tax that the paper says. If the
-  paper has other prices than the order, there is no way to record the difference yet.
+- The supplier's bill covers what was received and has no bill yet. You type the tax that the paper says.
+- If the paper charges another amount for a line, type that. The difference changes the value of the units that
+  are still in stock, and the part for those already sold goes to the cost of sales. The order keeps its price,
+  so the next receipt of it has the old cost.
+- A bill has to cover all that was received of its lines. A bill for only a part, freight and discounts on the
+  whole bill have no place yet, unless you spread them over the lines.
 - The same bill number of a supplier can't be recorded twice.
 - An order can be cancelled while it has nothing received, and can't be changed.
 - In the pages, choose its accounts first, under Purchases.

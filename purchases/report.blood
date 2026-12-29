@@ -91,3 +91,41 @@ pub fn payments(s: erp.Session, bill: i64) -> Vec<Payment> needs { sql.Db } fail
     allow(s)?
     saved(try sql"SELECT p.id, to_char(p.date, 'YYYY-MM-DD') AS date, p.amount, p.account, (p.reverses IS NOT NULL OR EXISTS (SELECT 1 FROM purchases_payments r WHERE r.reverses = p.id)) AS undone FROM purchases_payments p JOIN purchases_bills b ON b.id = p.bill WHERE b.company = ${s.company()} AND b.number = $bill ORDER BY p.id".query_as<Payment>())?
 }
+
+@derive(sql.Row)
+pub struct Unbilled {
+    pub position: i64,
+    pub product: str,
+    pub name: str,
+    pub quantity: str,
+    /// What the receipts cost, at the price of the order.
+    pub cost: str,
+    /// The day of the last receipt.
+    pub last: str,
+}
+
+/// What was received of an order and has no bill, by line. It needs [[READ]].
+pub fn unbilled(s: erp.Session, order: i64) -> Vec<Unbilled> needs { sql.Db } fails { Error } {
+    allow(s)?
+    let id = saved(try sql"SELECT id FROM purchases_orders WHERE company = ${s.company()} AND number = $order".scalar_opt<i64>())?
+    let .Some(id) = id else { return [] }
+    unbilled_of(id)?
+}
+
+fn unbilled_of(order: i64) -> Vec<Unbilled> needs { sql.Db } fails { Error } {
+    saved(try sql"SELECT r.position, p.code AS product, p.name, round(sum(m.quantity), CAST(p.places AS INT)) AS quantity, sum(m.value) AS cost, to_char(max(m.date), 'YYYY-MM-DD') AS last FROM purchases_receipts r JOIN erp_stock_moves m ON m.id = r.move JOIN erp_products p ON p.id = m.product WHERE r.order_id = $order AND r.bill IS NULL AND NOT EXISTS (SELECT 1 FROM erp_stock_moves b WHERE b.reverses = r.move) GROUP BY r.position, p.id ORDER BY r.position".query_as<Unbilled>())?
+}
+
+@derive(sql.Row)
+pub struct Changed {
+    pub product: str,
+    pub quantity: str,
+    /// What the bill charges minus what the order said.
+    pub amount: str,
+}
+
+/// Where a bill is different from its order. It needs [[READ]].
+pub fn differences(s: erp.Session, bill: i64) -> Vec<Changed> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT p.code AS product, d.quantity, d.amount FROM purchases_differences d JOIN purchases_bills b ON b.id = d.bill JOIN purchases_lines l ON l.order_id = b.order_id AND l.position = d.position JOIN erp_products p ON p.id = l.product WHERE b.company = ${s.company()} AND b.number = $bill ORDER BY d.position".query_as<Changed>())?
+}

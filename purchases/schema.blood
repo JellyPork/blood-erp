@@ -89,3 +89,18 @@ SELECT erp_track('purchases_bills');
 SELECT erp_track('purchases_receipts');
 SELECT erp_track('purchases_payments');
 "#
+
+/// The second step: what bills charge apart from the order.
+pub const DIFFERENCES: str = r#"
+CREATE TABLE purchases_differences (
+    bill BIGINT NOT NULL REFERENCES purchases_bills,
+    position BIGINT NOT NULL,
+    date DATE NOT NULL,
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
+    -- What the bill charges minus what the receipts cost.
+    amount NUMERIC NOT NULL CHECK (amount <> 0),
+    PRIMARY KEY (bill, position)
+);
+SELECT erp_freeze('purchases_differences');
+SELECT erp_track('purchases_differences');
+"#
