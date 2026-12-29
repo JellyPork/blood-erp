@@ -115,7 +115,7 @@ is "no such module" "$(code "$site/m/nothing") $(send /m/purchases/new /m/nothin
 has "its permissions" /roles 'purchases.pay: pay suppliers'
 is "a role" "$(send /roles /roles/save name=Buyer may=purchases.read may=purchases.order)" "303 /roles"
 has "is saved" /users "purchases.order, purchases.read"
-is "not the administrator's" "$(send /roles /roles/save name=Administrator may=sales.read)" "422 "
+is "not the administrator's" "$(send /roles /roles/save name=Administrator may=sales.read) $(grep -c "the role .*Administrator.* can.*t change" "$bin/out")" "422  1"
 
 # A seller who starts with a temporary password.
 is "add a user" "$(send /users /users/add login=beto name=Beto role=Seller "company=Shop & Co")" "200 "
