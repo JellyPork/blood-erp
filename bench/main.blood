@@ -1,0 +1,27 @@
+namespace bench
+
+const ENTRIES: u64 = 200_000
+
+fn ms(from: u64, to: u64) -> u64 { (to - from) / 1_000_000 }
+
+pub fn main() fails { ledger.Error, decimal.InvalidScale, std.sys.IoError } {
+    let book = ledger.Book.new("USD")?
+    for i in 0u64..200 {
+        let kind = if i < 100 { ledger.Kind.Asset } else { ledger.Kind.Income }
+        book.add_account(ledger.Account { code: "${1000 + i}", name: "Account $i", kind })?
+    }
+    provide { std.sys.Host } {
+        let start = std.sys.Clock.now()
+        for i in 0..ENTRIES {
+            let date = std.time.civil_from_days(20_000 + (i * 7 % 365).to_i64())
+            let amount = decimal.Decimal.from_u64_scale(i * 37 % 100_000 + 1, 2)?
+            book.post(date, "Sale $i", [ledger.debit("${1000 + i % 100}", amount), ledger.credit("${1100 + i % 97}", amount)], .Some("INV-$i"))?
+        }
+        let posted = std.sys.Clock.now()
+        let rows = book.trial_balance(std.time.civil_from_days(20_100), std.time.civil_from_days(20_200))
+        let trial = std.sys.Clock.now()
+        let sheet = book.balance_sheet(std.time.civil_from_days(20_364))
+        let done = std.sys.Clock.now()
+        std.sys.Stdio.write_out("$ENTRIES entries posted in ${ms(start, posted)} ms\ntrial balance, ${rows.len()} rows: ${ms(posted, trial)} ms\nbalance sheet, ${sheet.total_assets}: ${ms(trial, done)} ms\n")?
+    }
+}

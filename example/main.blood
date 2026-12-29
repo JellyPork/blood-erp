@@ -1,0 +1,27 @@
+namespace example
+
+fn money(s: str) -> decimal.Decimal fails { std.Malformed, std.Overflow } { decimal.Decimal.parse(s)? }
+
+pub fn main() fails { ledger.Error, std.Malformed, std.Overflow, std.sys.IoError } {
+    let book = ledger.Book.new("MXN")?
+    book.add_account(ledger.Account { code: "101", name: "Cash", kind: .Asset })?
+    book.add_account(ledger.Account { code: "208", name: "VAT collected", kind: .Liability })?
+    book.add_account(ledger.Account { code: "301", name: "Capital", kind: .Equity })?
+    book.add_account(ledger.Account { code: "401", name: "Sales", kind: .Income })?
+
+    let first = std.time.Date { year: 2026, month: std.time.Month(1), day: std.time.Day(1) }
+    let last = std.time.Date { year: 2026, month: std.time.Month(1), day: std.time.Day(31) }
+    book.post(first, "Capital", [ledger.debit("101", money("50000")?), ledger.credit("301", money("50000")?)])?
+    book.post(last, "Invoice 1", [
+        ledger.debit("101", money("1160")?),
+        ledger.credit("401", money("1000")?),
+        ledger.credit("208", money("160")?),
+    ], .Some("INV-1"))?
+
+    provide { std.sys.Host } {
+        for r in book.trial_balance(first, last) {
+            std.sys.Stdio.write_out("${r.account}  ${r.closing}\n")?
+        }
+        std.sys.Stdio.write_out("profit ${book.income(first, last).profit}\n")?
+    }
+}

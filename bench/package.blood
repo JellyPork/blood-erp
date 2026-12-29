@@ -1,0 +1,6 @@
+/// Times 200,000 entries.
+Package {
+    name: "bench"
+    entry: "bench.main"
+    deps: [Dep { name: "ledger", source: .Path { path: "../ledger" } }, Dep { name: "decimal", source: .Blood, caps: [] }]
+}

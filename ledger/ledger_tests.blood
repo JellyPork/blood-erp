@@ -1,0 +1,304 @@
+/// The expected numbers are worked out by hand. The property tests add the entries up again with
+/// decimals, away from the code under test.
+namespace ledger
+
+fn dec(s: str) -> decimal.Decimal { decimal.Decimal.parse(s) ?? decimal.Decimal.MAX }
+
+fn on(month: u8, day: u8, year: i32 = 2026) -> std.time.Date {
+    std.time.Date { year, month: std.time.Month(month), day: std.time.Day(day) }
+}
+
+fn usd(amount: str) -> Option<Foreign> { .Some(Foreign { amount: dec(amount), currency: "USD" }) }
+
+/// A small shop that keeps its book in pesos and has a dollar account.
+fn shop() -> Book fails { Error } {
+    let b = Book.new("MXN")?
+    b.add_currency("USD")?
+    b.add_account(Account { code: "101", name: "Cash", kind: .Asset })?
+    b.add_account(Account { code: "102", name: "Dollar account", kind: .Asset, currency: .Some("USD") })?
+    b.add_account(Account { code: "105", name: "Customers", kind: .Asset })?
+    b.add_account(Account { code: "115", name: "Stock", kind: .Asset })?
+    b.add_account(Account { code: "201", name: "Suppliers", kind: .Liability })?
+    b.add_account(Account { code: "208", name: "VAT collected", kind: .Liability })?
+    b.add_account(Account { code: "301", name: "Capital", kind: .Equity })?
+    b.add_account(Account { code: "304", name: "Retained earnings", kind: .Equity })?
+    b.add_account(Account { code: "401", name: "Sales", kind: .Income })?
+    b.add_account(Account { code: "501", name: "Cost of sales", kind: .Expense })?
+    b.add_account(Account { code: "701", name: "Exchange differences", kind: .Expense })?
+    b
+}
+
+/// Six entries of 2026: capital, a purchase on credit, a sale with VAT, its cost, dollars bought at
+/// 18.00, and those dollars at 17.50 by the end of the year.
+fn year() -> Book fails { Error } {
+    let b = shop()?
+    b.post(on(1, 2), "Capital", [debit("101", dec("50000")), credit("301", dec("50000"))])?
+    b.post(on(2, 10), "Stock", [debit("115", dec("12000.50")), credit("201", dec("12000.50"))], .Some("BILL-77"))?
+    b.post(on(3, 5), "Sale", [debit("105", dec("11600")), credit("401", dec("10000")), credit("208", dec("1600"))], .Some("INV-1"))?
+    b.post(on(3, 5), "Cost of the sale", [debit("501", dec("6000.25")), credit("115", dec("6000.25"))])?
+    b.post(on(6, 1), "Dollars", [debit("102", dec("18000"), usd("1000")), credit("101", dec("18000"))])?
+    b.post(on(12, 31), "Dollars at 17.50", [debit("701", dec("500")), credit("102", dec("500"), usd("0"))])?
+    b
+}
+
+fn show_amounts(xs: Vec<Amount>) -> str {
+    let out = ""
+    for x in xs { out.push("${x.account}=${x.amount} ") }
+    out
+}
+
+fn show_trial(b: Book, from: std.time.Date, to: std.time.Date) -> str {
+    let out = ""
+    for r in b.trial_balance(from, to) { out.push("${r.account} ${r.opening} ${r.debit} ${r.credit} ${r.closing}\n") }
+    out
+}
+
+/// The message of the error that posting `lines` gives.
+fn refused(mut b: Book, date: std.time.Date, lines: Vec<Line>, reference: Option<str> = .None) -> str needs { std.test.Asserts } {
+    let before = show_trial(b, on(1, 1, 1), on(12, 31, 9999))
+    let count = b.len()
+    let why = try { "posted as ${b.post(date, "x", lines, reference)?}" } catch { e => std.text.show(e) }
+    std.test.assert_eq("an error changes nothing", show_trial(b, on(1, 1, 1), on(12, 31, 9999)), before)
+    assert b.len() == count
+    why
+}
+
+test "balances" {
+    let b = year()?
+    std.test.assert_eq("cash", "${b.balance("101", on(12, 31))?}", "32000.00")
+    std.test.assert_eq("cash before the dollars", "${b.balance("101", on(5, 31))?}", "50000.00")
+    std.test.assert_eq("cash before it all", "${b.balance("101", on(1, 1))?}", "0.00")
+    std.test.assert_eq("suppliers", "${b.balance("201", on(12, 31))?}", "-12000.50")
+    std.test.assert_eq("dollars in pesos", "${b.balance("102", on(12, 31))?}", "17500.00")
+    std.test.assert_eq("dollars", "${b.foreign_balance("102", "USD", on(12, 31))?}", "1000.00")
+}
+
+test "trial balance" {
+    std.test.assert_eq("march", show_trial(year()?, on(3, 1), on(3, 31)),
+        "101 50000.00 0.00 0.00 50000.00\n105 0.00 11600.00 0.00 11600.00\n115 12000.50 0.00 6000.25 6000.25\n201 -12000.50 0.00 0.00 -12000.50\n208 0.00 0.00 1600.00 -1600.00\n301 -50000.00 0.00 0.00 -50000.00\n401 0.00 0.00 10000.00 -10000.00\n501 0.00 6000.25 0.00 6000.25\n")
+}
+
+test "the first and last day belong to the period" {
+    let b = year()?
+    std.test.assert_eq("trial", show_trial(b, on(6, 1), on(6, 1)).split("\n")[0], "101 50000.00 0.00 18000.00 32000.00")
+    let rows = b.statement("101", on(6, 1), on(6, 1))?
+    assert rows.len() == 1
+    std.test.assert_eq("statement", "${rows[0].amount} ${rows[0].balance}", "-18000.00 32000.00")
+}
+
+test "income and balance sheet" {
+    let b = year()?
+    let i = b.income(on(1, 1), on(12, 31))
+    std.test.assert_eq("income", show_amounts(i.income), "401=10000.00 ")
+    std.test.assert_eq("expenses", show_amounts(i.expenses), "501=6000.25 701=500.00 ")
+    std.test.assert_eq("profit", "${i.profit}", "3499.75")
+    std.test.assert_eq("first quarter", "${b.income(on(1, 1), on(3, 31)).profit}", "3999.75")
+    let s = b.balance_sheet(on(12, 31))
+    std.test.assert_eq("assets", show_amounts(s.assets), "101=32000.00 102=17500.00 105=11600.00 115=6000.25 ")
+    std.test.assert_eq("liabilities", show_amounts(s.liabilities), "201=12000.50 208=1600.00 ")
+    std.test.assert_eq("equity", show_amounts(s.equity), "301=50000.00 ")
+    std.test.assert_eq("unclosed", "${s.unclosed}", "3499.75")
+    std.test.assert_eq("totals", "${s.total_assets} ${s.total_claims}", "67100.25 67100.25")
+}
+
+test "a statement goes by date, not by order of posting" {
+    let b = year()?
+    b.post(on(2, 1), "Late receipt", [debit("501", dec("100")), credit("101", dec("100"))])?
+    let out = ""
+    for r in b.statement("101", on(1, 15), on(12, 31))? { out.push("${r.entry} ${r.date} ${r.amount} ${r.balance}\n") }
+    std.test.assert_eq("cash", out, "7 2026-02-01 -100.00 49900.00\n5 2026-06-01 -18000.00 31900.00\n")
+}
+
+test "closing a year" {
+    let b = year()?
+    let id = b.close(on(12, 31), "304", "Close 2026")?
+    assert b.entry(id)?.closing
+    std.test.assert_eq("retained", "${b.balance("304", on(12, 31))?}", "-3499.75")
+    std.test.assert_eq("sales", "${b.balance("401", on(12, 31))?}", "0.00")
+    std.test.assert_eq("the year still reports", "${b.income(on(1, 1), on(12, 31)).profit}", "3499.75")
+    let s = b.balance_sheet(on(12, 31))
+    std.test.assert_eq("sheet", "${s.unclosed} ${s.total_assets} ${s.total_claims}", "0.00 67100.25 67100.25")
+    std.test.assert_eq("again", try { "${b.close(on(12, 31), "304", "x")?}" } catch { e => std.text.show(e) }, "no income or expense to close")
+    std.test.assert_eq("into cash", try { "${b.close(on(12, 31), "101", "x")?}" } catch { e => std.text.show(e) }, "account '101': it must be an equity account")
+    b.reverse(id, on(12, 31), "Reopen")?
+    std.test.assert_eq("reopened", "${b.balance("401", on(12, 31))?} ${b.income(on(1, 1), on(12, 31)).profit}", "-10000.00 3499.75")
+    // A bill that arrives after closing leaves only itself to close.
+    b.close(on(12, 31), "304", "Close 2026")?
+    b.post(on(12, 30), "Late bill", [debit("501", dec("9.75")), credit("201", dec("9.75"))])?
+    let late = b.close(on(12, 31), "304", "Close 2026 again")?
+    assert b.entry(late)?.lines.len() == 2
+    std.test.assert_eq("retained after it", "${b.balance("304", on(12, 31))?}", "-3490.00")
+}
+
+test "reversing" {
+    let b = year()?
+    let id = b.reverse(5, on(6, 2), "Dollars, undone")?
+    assert b.entry(id)?.reverses is .Some(5)
+    std.test.assert_eq("cash", "${b.balance("101", on(6, 2))?}", "50000.00")
+    std.test.assert_eq("dollars", "${b.foreign_balance("102", "USD", on(6, 2))?}", "0.00")
+    std.test.assert_eq("twice", try { "${b.reverse(5, on(6, 3), "x")?}" } catch { e => std.text.show(e) }, "entry $id already reverses it")
+    std.test.assert_eq("too early", try { "${b.reverse(3, on(3, 4), "x")?}" } catch { e => std.text.show(e) }, "a reversal can't come before its entry")
+    std.test.assert_eq("missing", try { "${b.reverse(99, on(3, 4), "x")?}" } catch { e => std.text.show(e) }, "there is no entry 99")
+    assert (try b.entry(0)) is .Err(_)
+}
+
+test "refused entries" {
+    let b = year()?
+    let d = on(7, 1)
+    std.test.assert_eq("unbalanced", refused(mut b, d, [debit("101", dec("10")), credit("401", dec("9.99"))]), "debits minus credits is 0.01, not 0")
+    std.test.assert_eq("one line", refused(mut b, d, [debit("101", dec("10"))]), "an entry needs at least two lines")
+    std.test.assert_eq("empty", refused(mut b, d, []), "an entry needs at least two lines")
+    std.test.assert_eq("no account", refused(mut b, d, [debit("999", dec("10")), credit("401", dec("10"))]), "there is no account '999'")
+    std.test.assert_eq("zero", refused(mut b, d, [debit("101", dec("0")), credit("401", dec("0"))]), "line 0: the amount must be more than 0")
+    std.test.assert_eq("negative", refused(mut b, d, [debit("101", dec("5")), credit("401", dec("-5"))]), "line 1: the amount must be more than 0")
+    std.test.assert_eq("half a cent", refused(mut b, d, [debit("101", dec("0.005")), credit("401", dec("0.005"))]), "line 0: 0.005 has more than 2 decimals")
+    std.test.assert_eq("same reference", refused(mut b, d, [debit("101", dec("5")), credit("401", dec("5"))], .Some("INV-1")), "entry 3 already has the reference 'INV-1'")
+    std.test.assert_eq("dollars missing", refused(mut b, d, [debit("102", dec("5")), credit("401", dec("5"))]), "line 0: account '102' needs a foreign amount in USD")
+    std.test.assert_eq("no currency", refused(mut b, d, [debit("101", dec("5"), .Some(Foreign { amount: dec("1"), currency: "EUR" })), credit("401", dec("5"))]), "there is no currency 'EUR'")
+    std.test.assert_eq("own currency", refused(mut b, d, [debit("101", dec("5"), .Some(Foreign { amount: dec("5"), currency: "MXN" })), credit("401", dec("5"))]), "line 0: the foreign amount is in the book's own currency")
+    std.test.assert_eq("negative dollars", refused(mut b, d, [debit("102", dec("5"), usd("-1")), credit("401", dec("5"))]), "line 0: the foreign amount can't be negative")
+    std.test.assert_eq("huge", refused(mut b, d, [debit("101", decimal.Decimal.MAX), credit("401", decimal.Decimal.MAX)]), "the amounts are too large for this book")
+    b.lock(.Some(d))
+    std.test.assert_eq("locked", refused(mut b, d, [debit("101", dec("5")), credit("401", dec("5"))]), "the book is locked until 2026-07-01")
+    b.post(on(7, 2), "Next day", [debit("101", dec("5.0")), credit("401", dec("5.000"))])?
+    b.lock(.None)
+    b.post(d, "Unlocked", [debit("101", dec("5")), credit("401", dec("5"))])?
+    assert b.len() == 8
+}
+
+test "the totals stop before 64 bits run out" {
+    let b = shop()?
+    let half = dec("46116860184273879.03")
+    b.post(on(1, 1), "Half", [debit("101", half), credit("301", half)])?
+    std.test.assert_eq("one more cent", refused(mut b, on(1, 1), [debit("101", dec("0.01")), credit("301", dec("0.01"))]), "the amounts are too large for this book")
+    let dollars = usd("92233720368547758.07")
+    let c = shop()?
+    c.post(on(1, 1), "Dollars", [debit("102", dec("1"), dollars), credit("301", dec("1"))])?
+    std.test.assert_eq("one more dollar cent", refused(mut c, on(1, 1), [debit("102", dec("1"), usd("0.01")), credit("301", dec("1"))]), "the amounts are too large for this book")
+    std.test.assert_eq("reports", "${b.balance_sheet(on(1, 1)).total_claims}", "46116860184273879.03")
+}
+
+test "accounts" {
+    let b = year()?
+    std.test.assert_eq("same code", try { b.add_account(Account { code: "101", name: "x", kind: .Asset })?; "" } catch { e => std.text.show(e) }, "account '101': it already exists")
+    std.test.assert_eq("no code", try { b.add_account(Account { code: "", name: "x", kind: .Asset })?; "" } catch { e => std.text.show(e) }, "account '': it needs a code")
+    std.test.assert_eq("no currency", try { b.add_account(Account { code: "103", name: "x", kind: .Asset, currency: .Some("EUR") })?; "" } catch { e => std.text.show(e) }, "there is no currency 'EUR'")
+    std.test.assert_eq("dollar sales", try { b.add_account(Account { code: "402", name: "x", kind: .Income, currency: .Some("USD") })?; "" } catch { e => std.text.show(e) }, "account '402': income and expenses are kept in the book's currency")
+    std.test.assert_eq("same currency", try { b.add_currency("USD")?; "" } catch { e => std.text.show(e) }, "currency 'USD': it already exists")
+    std.test.assert_eq("nine decimals", try { b.add_currency("XYZ", 9)?; "" } catch { e => std.text.show(e) }, "currency 'XYZ': it can have up to 8 decimals")
+    std.test.assert_eq("in use", try { b.close_account("101")?; "" } catch { e => std.text.show(e) }, "account '101': it still has a balance")
+    b.close_account("304")?
+    std.test.assert_eq("closed", refused(mut b, on(7, 1), [debit("101", dec("5")), credit("304", dec("5"))]), "account '304' is closed")
+    b.reopen_account("304")?
+    b.post(on(7, 1), "Reopened", [debit("101", dec("5")), credit("304", dec("5"))])?
+    assert b.accounts().len() == 11 && b.account("101")?.name == "Cash"
+    assert b.find("INV-1") is .Some(3) && b.find("INV-2") is .None
+}
+
+test "a dollar account with no pesos left but some dollars can't close" {
+    let b = shop()?
+    b.post(on(1, 1), "In", [debit("102", dec("20"), usd("1")), credit("301", dec("20"))])?
+    b.post(on(1, 2), "Written down", [debit("701", dec("20")), credit("102", dec("20"), usd("0"))])?
+    std.test.assert_eq("held", try { b.close_account("102")?; "" } catch { e => std.text.show(e) }, "account '102': it still has a balance")
+}
+
+test "a currency without decimals" {
+    let b = Book.new("JPY", 0)?
+    b.add_account(Account { code: "1", name: "Cash", kind: .Asset })?
+    b.add_account(Account { code: "2", name: "Capital", kind: .Equity })?
+    b.post(on(1, 1), "Capital", [debit("1", dec("500")), credit("2", dec("500"))])?
+    std.test.assert_eq("cash", "${b.balance("1", on(1, 1))?}", "500")
+    std.test.assert_eq("half", refused(mut b, on(1, 1), [debit("1", dec("0.5")), credit("2", dec("0.5"))]), "line 0: 0.5 has more than 0 decimals")
+}
+
+fn cents(n: u64) -> decimal.Decimal { decimal.Decimal.from_u64_scale(n, 2) ?? decimal.Decimal.MAX }
+
+/// A book with random entries, reversals and closings. Some of them fail, which must do no harm.
+fn random_book(mut t: std.Tape) -> Book fails { Error } {
+    let b = shop()?
+    let codes = ["101", "105", "115", "201", "208", "301", "304", "401", "501", "701"]
+    for _ in 0..t.pick(40) {
+        let date = on((t.pick(12) + 1).to_u8(), (t.pick(28) + 1).to_u8())
+        let what = t.pick(10)
+        if what == 0 && b.len() > 0 {
+            let _ = try b.reverse(t.pick(b.len()) + 1, date, "undo")
+        } else if what == 1 {
+            let _ = try b.close(date, "304", "close")
+        } else {
+            let lines: Vec<Line> = []
+            let total: u64 = 0
+            for _ in 0..t.pick(4) + 1 {
+                let n = t.pick(1_000_000) + 1
+                total += n
+                let f: Option<Foreign> = if t.pick(3) == 0 { .Some(Foreign { amount: cents(t.pick(1000)), currency: "USD" }) } else { .None }
+                lines.push(debit(codes[t.pick(10)], cents(n), f))
+            }
+            // One entry in ten is a cent off.
+            if t.pick(10) == 0 { total += 1 }
+            if total > 1 {
+                let first = t.pick(total - 1) + 1
+                lines.push(credit(codes[t.pick(10)], cents(first)))
+                total -= first
+            }
+            lines.push(credit("102", cents(total), .Some(Foreign { amount: cents(t.pick(1000)), currency: "USD" })))
+            let _ = try b.post(date, "random", lines)
+        }
+    }
+    b
+}
+
+/// The lines of an account between two days, added up again from the entries.
+fn again(b: Book, account: Option<str>, from: std.time.Date, to: std.time.Date, foreign: bool = false) -> decimal.Decimal {
+    let out = decimal.Decimal.ZERO
+    for id in 1..b.len() + 1 {
+        let e = b.entry(id) ?? continue
+        if e.date < from || e.date > to { continue }
+        for l in e.lines {
+            if account is .Some(a) && a != l.account { continue }
+            let n = if foreign { if l.foreign is .Some(f) { f.amount } else { decimal.Decimal.ZERO } } else { l.amount }
+            out = out.checked_add(if l.side == .Debit { n } else { n.neg() }) ?? decimal.Decimal.MAX
+        }
+    }
+    out
+}
+
+@tag("property")
+test "reports match the entries added up again" (seed: u64, mut t: std.Tape) {
+    let b = random_book(mut t)?
+    let first = on(1, 1)
+    let from = on((t.pick(12) + 1).to_u8(), 1)
+    let to = on(from.month.to_u64().to_u8(), 28)
+    assert again(b, .None, first, on(12, 31)).is_zero()
+    let debit = decimal.Decimal.ZERO
+    let credit = decimal.Decimal.ZERO
+    let sum = decimal.Decimal.ZERO
+    for r in b.trial_balance(from, to) {
+        assert r.closing == again(b, .Some(r.account.clone()), first, to) && r.closing == b.balance(r.account, to)?
+        assert r.closing == r.opening.checked_add(r.debit)?.checked_sub(r.credit)?
+        debit = debit.checked_add(r.debit)?
+        credit = credit.checked_add(r.credit)?
+        sum = sum.checked_add(r.closing)?
+    }
+    assert debit == credit && sum.is_zero()
+    for a in b.accounts() {
+        assert b.foreign_balance(a.code, "USD", to)? == again(b, .Some(a.code.clone()), first, to, true)
+        let rows = b.statement(a.code, from, to)?
+        if !rows.is_empty() { assert rows[rows.len() - 1].balance == b.balance(a.code, to)? }
+        for i in 1..rows.len() { assert rows[i - 1].date <= rows[i].date }
+    }
+    let s = b.balance_sheet(to)
+    assert s.total_assets == s.total_claims
+}
+
+@tag("property")
+test "posting the entries again makes the same book" (seed: u64, mut t: std.Tape) {
+    let b = random_book(mut t)?
+    let copy = shop()?
+    for id in 1..b.len() + 1 {
+        let e = b.entry(id)?
+        let new = if e.reverses is .Some(old) { copy.reverse(old, e.date, e.text)? } else if e.closing { copy.close(e.date, "304", e.text)? } else { copy.post(e.date, e.text, e.lines, e.reference)? }
+        assert new == id
+    }
+    std.test.assert_eq("trial", show_trial(copy, on(1, 1), on(12, 31)), show_trial(b, on(1, 1), on(12, 31)))
+    std.test.assert_eq("profit", "${copy.income(on(1, 1), on(12, 31)).profit}", "${b.income(on(1, 1), on(12, 31)).profit}")
+}

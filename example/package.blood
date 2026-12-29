@@ -1,0 +1,6 @@
+/// A small shop's first month, as an example of `ledger`.
+Package {
+    name: "example"
+    entry: "example.main"
+    deps: [Dep { name: "ledger", source: .Path { path: "../ledger" } }, Dep { name: "decimal", source: .Blood, caps: [] }]
+}

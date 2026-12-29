@@ -1,0 +1,139 @@
+namespace ledger
+
+/// Debits minus credits at the end of `date`. It is negative for an account that owes, such as a loan
+/// or a sales account.
+pub fn Book.balance(b: Book, account: str, date: std.time.Date) -> decimal.Decimal fails { Error } {
+    to_decimal(sum_until(b.accounts[find_account(b, account)?], date), b.currencies[0].places)
+}
+
+/// What an account holds in another currency at the end of `date`.
+pub fn Book.foreign_balance(b: Book, account: str, currency: str, date: std.time.Date) -> decimal.Decimal fails { Error } {
+    let at = find_account(b, account)?
+    let .Some(c) = find_currency(b, currency) else { fail Error.NoCurrency { code: currency.clone() } }
+    let out: i64 = 0
+    for p in b.accounts[at].postings { if p.currency == c && p.date <= date { out += p.foreign } }
+    to_decimal(out, b.currencies[c].places)
+}
+
+pub struct TrialRow {
+    pub account: str,
+    /// Debits minus credits before the first day.
+    pub opening: decimal.Decimal,
+    pub debit: decimal.Decimal,
+    pub credit: decimal.Decimal,
+    /// Debits minus credits at the end of the last day.
+    pub closing: decimal.Decimal,
+}
+
+/// Every account that has a balance or a movement between two days, both included, sorted by code.
+/// The debits of all rows equal the credits, and the balances add up to 0.
+pub fn Book.trial_balance(b: Book, from: std.time.Date, to: std.time.Date) -> Vec<TrialRow> {
+    let places = b.currencies[0].places
+    let out: Vec<TrialRow> = []
+    for s in b.accounts {
+        let opening: i64 = 0
+        let debit: i64 = 0
+        let credit: i64 = 0
+        for p in s.postings {
+            if p.date > to { continue }
+            if p.date < from { opening += p.amount } else if p.amount > 0 { debit += p.amount } else { credit -= p.amount }
+        }
+        if opening == 0 && debit == 0 && credit == 0 { continue }
+        out.push(TrialRow {
+            account: s.account.code.clone(), opening: to_decimal(opening, places), debit: to_decimal(debit, places),
+            credit: to_decimal(credit, places), closing: to_decimal(opening + debit - credit, places),
+        })
+    }
+    out.sort_by(|x, y| x.account.cmp(y.account))
+    out
+}
+
+@derive(Copy)
+pub struct StatementRow {
+    pub entry: u64,
+    pub date: std.time.Date,
+    /// Debits are positive and credits negative.
+    pub amount: decimal.Decimal,
+    /// The balance after this row.
+    pub balance: decimal.Decimal,
+}
+
+/// The movements of one account between two days, both included, by date and then by entry.
+pub fn Book.statement(b: Book, account: str, from: std.time.Date, to: std.time.Date) -> Vec<StatementRow> fails { Error } {
+    let places = b.currencies[0].places
+    let balance: i64 = 0
+    let rows: Vec<Posting> = []
+    for p in b.accounts[find_account(b, account)?].postings {
+        if p.date < from { balance += p.amount } else if p.date <= to { rows.push(p) }
+    }
+    // The sort is stable, and postings are already in the order of their entries.
+    rows.sort_by(|x, y| x.date.cmp(y.date))
+    let out: Vec<StatementRow> = []
+    for p in rows {
+        balance += p.amount
+        out.push(StatementRow { entry: p.entry, date: p.date, amount: to_decimal(p.amount, places), balance: to_decimal(balance, places) })
+    }
+    out
+}
+
+/// An account and its amount, which is positive on the side that its kind normally has.
+pub struct Amount {
+    pub account: str,
+    pub amount: decimal.Decimal,
+}
+
+pub struct Income {
+    pub income: Vec<Amount>,
+    pub expenses: Vec<Amount>,
+    /// Income minus expenses, so a loss is negative.
+    pub profit: decimal.Decimal,
+}
+
+/// What was earned and spent between two days, both included. It leaves out the entries of
+/// [[Book.close]], which would turn a closed year into zeros.
+pub fn Book.income(b: Book, from: std.time.Date, to: std.time.Date) -> Income {
+    let (income, earned) = amounts(b, .Income, |p| !p.closing && p.date >= from && p.date <= to)
+    let (expenses, spent) = amounts(b, .Expense, |p| !p.closing && p.date >= from && p.date <= to)
+    Income { income, expenses, profit: to_decimal(earned - spent, b.currencies[0].places) }
+}
+
+pub struct BalanceSheet {
+    pub assets: Vec<Amount>,
+    pub liabilities: Vec<Amount>,
+    pub equity: Vec<Amount>,
+    /// The profit that no [[Book.close]] has moved to equity yet.
+    pub unclosed: decimal.Decimal,
+    pub total_assets: decimal.Decimal,
+    /// Liabilities, equity and `unclosed`, which always equals `total_assets`.
+    pub total_claims: decimal.Decimal,
+}
+
+pub fn Book.balance_sheet(b: Book, date: std.time.Date) -> BalanceSheet {
+    let places = b.currencies[0].places
+    let (assets, owned) = amounts(b, .Asset, |p| p.date <= date)
+    let (liabilities, owed) = amounts(b, .Liability, |p| p.date <= date)
+    let (equity, own) = amounts(b, .Equity, |p| p.date <= date)
+    let (_, earned) = amounts(b, .Income, |p| p.date <= date)
+    let (_, spent) = amounts(b, .Expense, |p| p.date <= date)
+    BalanceSheet {
+        assets, liabilities, equity, unclosed: to_decimal(earned - spent, places),
+        total_assets: to_decimal(owned, places), total_claims: to_decimal(owed + own + (earned - spent), places),
+    }
+}
+
+/// The accounts of a kind with their amounts, sorted by code and without the zeros, and the total.
+fn amounts(b: Book, kind: Kind, keep: |Posting| -> bool) -> (Vec<Amount>, i64) {
+    let out: Vec<Amount> = []
+    let total: i64 = 0
+    for s in b.accounts {
+        if s.account.kind != kind { continue }
+        let n: i64 = 0
+        for p in s.postings { if keep(p) { n += p.amount } }
+        if n == 0 { continue }
+        if !kind.is_debit() { n = -n }
+        total += n
+        out.push(Amount { account: s.account.code.clone(), amount: to_decimal(n, b.currencies[0].places) })
+    }
+    out.sort_by(|x, y| x.account.cmp(y.account))
+    (out, total)
+}

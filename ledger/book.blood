@@ -1,0 +1,250 @@
+namespace ledger
+
+/// One line, in the smallest unit of each currency. A credit is negative.
+@derive(Copy)
+priv struct Posting {
+    entry: u64,
+    date: std.time.Date,
+    closing: bool,
+    amount: i64,
+    /// An index in `Book.currencies`, which is 0 without a foreign amount.
+    currency: u64,
+    foreign: i64,
+}
+
+priv struct Slot {
+    account: Account,
+    closed: bool,
+    postings: Vec<Posting>,
+}
+
+priv struct Currency {
+    code: str,
+    places: u8,
+    /// Every amount in this currency, added without its sign. No sum of postings can be larger, so
+    /// while this fits, no report can overflow.
+    volume: i64,
+}
+
+pub struct Book {
+    /// The first one is the book's own.
+    priv currencies: Vec<Currency>,
+    priv accounts: Vec<Slot>,
+    priv by_code: Map<str, u64>,
+    priv entries: Vec<Entry>,
+    priv by_reference: Map<str, u64>,
+    /// The entry that reverses each reversed one.
+    priv reversed: Map<u64, u64>,
+    priv locked: Option<std.time.Date>,
+}
+
+/// An empty book that keeps its accounts in `currency`, with `places` decimals.
+pub fn Book.new(currency: str, places: u8 = 2) -> Book fails { Error } {
+    let b = Book {
+        currencies: [], accounts: [], by_code: Map.new(), entries: [], by_reference: Map.new(),
+        reversed: Map.new(), locked: .None,
+    }
+    b.add_currency(currency, places)?
+    b
+}
+
+/// Lets lines carry amounts in `code`. `places` is at most 8.
+pub fn Book.add_currency(mut b: Book, code: str, places: u8 = 2) fails { Error } {
+    if code.is_empty() { fail Error.BadCurrency { code: code.clone(), reason: "it needs a code" } }
+    if places > 8 { fail Error.BadCurrency { code: code.clone(), reason: "it can have up to 8 decimals" } }
+    if find_currency(b, code) is .Some(_) { fail Error.BadCurrency { code: code.clone(), reason: "it already exists" } }
+    b.currencies.push(Currency { code: code.clone(), places, volume: 0 })
+}
+
+pub fn Book.add_account(mut b: Book, account: Account) fails { Error } {
+    let code = account.code
+    if code.is_empty() { fail Error.BadAccount { code: code.clone(), reason: "it needs a code" } }
+    if b.by_code.contains(code) { fail Error.BadAccount { code: code.clone(), reason: "it already exists" } }
+    if account.currency is .Some(c) {
+        let .Some(i) = find_currency(b, c) else { fail Error.NoCurrency { code: c.clone() } }
+        if i == 0 { fail Error.BadAccount { code: code.clone(), reason: "it doesn't need a currency to use the book's own" } }
+        if account.kind == .Income || account.kind == .Expense {
+            fail Error.BadAccount { code: code.clone(), reason: "income and expenses are kept in the book's currency" }
+        }
+    }
+    b.by_code.insert(code.clone(), b.accounts.len())
+    b.accounts.push(Slot { account: account.clone(), closed: false, postings: [] })
+}
+
+pub fn Book.account(b: Book, code: str) -> Account fails { Error } {
+    b.accounts[find_account(b, code)?].account.clone()
+}
+
+/// Every account, in the order they were added.
+pub fn Book.accounts(b: Book) -> Vec<Account> {
+    let out: Vec<Account> = []
+    for s in b.accounts { out.push(s.account.clone()) }
+    out
+}
+
+/// Refuses new lines in an account, whose balance must be 0.
+pub fn Book.close_account(mut b: Book, code: str) fails { Error } {
+    let i = find_account(b, code)?
+    let foreign: Map<u64, i64> = Map.new()
+    let total: i64 = 0
+    for p in b.accounts[i].postings {
+        total += p.amount
+        foreign.insert(p.currency, (foreign.get(p.currency) ?? 0) + p.foreign)
+    }
+    let held = b.accounts[i].account.currency is .Some(_) && foreign.values().any(|x| x != 0)
+    if total != 0 || held { fail Error.BadAccount { code: code.clone(), reason: "it still has a balance" } }
+    b.accounts[i].closed = true
+}
+
+pub fn Book.reopen_account(mut b: Book, code: str) fails { Error } {
+    let i = find_account(b, code)?
+    b.accounts[i].closed = false
+}
+
+/// Refuses entries dated on or before `until`, to keep reports that were already filed. An earlier
+/// date than the last one unlocks the days between.
+pub fn Book.lock(mut b: Book, until: Option<std.time.Date>) { b.locked = until }
+
+pub fn Book.locked(b: Book) -> Option<std.time.Date> { b.locked }
+
+/// Adds an entry and returns its id. The debits must equal the credits in the book's currency. A
+/// `reference`, such as an invoice number, can be in the book only once. An error leaves the book as
+/// it was.
+pub fn Book.post(mut b: Book, date: std.time.Date, text: str, lines: Vec<Line>, reference: Option<str> = .None) -> u64
+    fails { Error }
+{
+    add_entry(mut b, date, text, lines, reference, .None, false)?
+}
+
+/// Undoes an entry with a new one that has its sides swapped, and returns the new id. Each entry can
+/// be reversed once.
+pub fn Book.reverse(mut b: Book, id: u64, date: std.time.Date, text: str) -> u64 fails { Error } {
+    let e = b.entry(id)?
+    if b.reversed.lookup(id) is .Some(by) { fail Error.AlreadyReversed { by } }
+    if date < e.date { fail Error.BadDate { reason: "a reversal can't come before its entry" } }
+    let lines: Vec<Line> = []
+    for l in e.lines { lines.push(Line { account: l.account.clone(), side: if l.side == .Debit { .Credit } else { .Debit }, amount: l.amount, foreign: l.foreign.clone() }) }
+    let new = add_entry(mut b, date, text, lines, .None, .Some(id), e.closing)?
+    b.reversed.insert(id, new)
+    new
+}
+
+/// Moves what income and expenses add up to at the end of `date` into the equity account `into`, and
+/// leaves them at 0. Reports of income still show the year as it was.
+pub fn Book.close(mut b: Book, date: std.time.Date, into: str, text: str) -> u64 fails { Error } {
+    let target = find_account(b, into)?
+    if b.accounts[target].account.kind != .Equity { fail Error.BadAccount { code: into.clone(), reason: "it must be an equity account" } }
+    let lines: Vec<Line> = []
+    let result: i64 = 0
+    for s in b.accounts {
+        if s.account.kind != .Income && s.account.kind != .Expense { continue }
+        let left = sum_until(s, date)
+        if left == 0 { continue }
+        result += left
+        lines.push(line_of(b, s.account.code, -left))
+    }
+    if lines.is_empty() { fail Error.NothingToClose }
+    if result != 0 { lines.push(line_of(b, into, result)) }
+    add_entry(mut b, date, text, lines, .None, .None, true)?
+}
+
+pub fn Book.entry(b: Book, id: u64) -> Entry fails { Error } {
+    if id == 0 || id > b.entries.len() { fail Error.NoEntry { id } }
+    b.entries[id - 1].clone()
+}
+
+/// How many entries the book has. Their ids go from 1 to this number.
+pub fn Book.len(b: Book) -> u64 { b.entries.len() }
+
+/// The entry with this reference.
+pub fn Book.find(b: Book, reference: str) -> Option<u64> { b.by_reference.lookup(reference) }
+
+fn find_currency(b: Book, code: str) -> Option<u64> {
+    for i in 0..b.currencies.len() {
+        if b.currencies[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+fn find_account(b: Book, code: str) -> u64 fails { Error } {
+    let .Some(i) = b.by_code.lookup(code) else { fail Error.NoAccount { code: code.clone() } }
+    i
+}
+
+/// `units` of the book's currency as a line, which a negative number makes a credit.
+fn line_of(b: Book, account: str, units: i64) -> Line {
+    let amount = to_decimal(units, b.currencies[0].places)
+    Line { account: account.clone(), side: if units < 0 { .Credit } else { .Debit }, amount: amount.abs(), foreign: .None }
+}
+
+/// Exact: `places` is at most 8, and a decimal holds 96 bits.
+fn to_decimal(units: i64, places: u8) -> decimal.Decimal requires places <= 8 {
+    decimal.Decimal.from_i64_scale(units, places) ?? decimal.Decimal.ZERO
+}
+
+/// The amount in the smallest unit of a currency, without rounding.
+fn to_units(x: decimal.Decimal, places: u8, line: u64) -> i64 fails { Error } {
+    let r = x.rescale_exact(places) catch {
+        decimal.Inexact { .. } => fail Error.BadLine { line, reason: "$x has more than $places decimals" }
+        decimal.InvalidScale { .. } => fail Error.TooLarge
+        std.Overflow { .. } => fail Error.TooLarge
+    }
+    if r.mantissa_hi() != 0 || r.mantissa_lo() > std.i64.MAX.to_u64() { fail Error.TooLarge }
+    let n = r.mantissa_lo().to_i64()
+    if r.is_negative() { -n } else { n }
+}
+
+fn add(a: i64, b: i64) -> i64 fails { Error } {
+    std.i64.checked_add(a, b) catch { std.Overflow { .. } => fail Error.TooLarge }
+}
+
+/// Every check comes before the first change, so an error leaves the book as it was.
+fn add_entry(mut b: Book, date: std.time.Date, text: str, lines: Vec<Line>, reference: Option<str>, reverses: Option<u64>, closing: bool) -> u64
+    fails { Error }
+{
+    if b.locked is .Some(until) && date <= until { fail Error.Locked { until } }
+    if reference is .Some(r) && b.by_reference.lookup(r) is .Some(entry) { fail Error.DuplicateReference { reference: r.clone(), entry } }
+    if lines.len() < 2 { fail Error.TooFewLines }
+    let id = b.entries.len() + 1
+    let postings: Vec<(u64, Posting)> = []
+    let volumes: Vec<i64> = []
+    for c in b.currencies { volumes.push(c.volume) }
+    let total: i64 = 0
+    for i in 0..lines.len() {
+        let l = lines.get_view(i) ?? continue
+        let at = find_account(b, l.account)?
+        if b.accounts[at].closed { fail Error.Closed { code: l.account.clone() } }
+        let sign: i64 = if l.side == .Debit { 1 } else { -1 }
+        let amount = to_units(l.amount, b.currencies[0].places, i)?
+        if amount <= 0 { fail Error.BadLine { line: i, reason: "the amount must be more than 0" } }
+        volumes[0] = add(volumes[0], amount)?
+        let currency: u64 = 0
+        let foreign: i64 = 0
+        if l.foreign is .Some(f) {
+            let .Some(c) = find_currency(b, f.currency) else { fail Error.NoCurrency { code: f.currency.clone() } }
+            if c == 0 { fail Error.BadLine { line: i, reason: "the foreign amount is in the book's own currency" } }
+            currency = c
+            foreign = to_units(f.amount, b.currencies[c].places, i)?
+            if foreign < 0 { fail Error.BadLine { line: i, reason: "the foreign amount can't be negative" } }
+            volumes[c] = add(volumes[c], foreign)?
+        }
+        if b.accounts[at].account.currency is .Some(want) && b.currencies[currency].code != want {
+            fail Error.BadLine { line: i, reason: "account '${l.account}' needs a foreign amount in $want" }
+        }
+        total += sign * amount
+        postings.push((at, Posting { entry: id, date, closing, amount: sign * amount, currency, foreign: sign * foreign }))
+    }
+    if total != 0 { fail Error.Unbalanced { by: to_decimal(total, b.currencies[0].places) } }
+
+    for i in 0..volumes.len() { b.currencies[i].volume = volumes[i] }
+    for (at, p) in postings { b.accounts[at].postings.push(p) }
+    if reference is .Some(r) { b.by_reference.insert(r.clone(), id) }
+    b.entries.push(Entry { id, date, text: text.clone(), reference: reference.clone(), lines: lines.clone(), reverses, closing })
+    id
+}
+
+fn sum_until(s: Slot, date: std.time.Date) -> i64 {
+    let out: i64 = 0
+    for p in s.postings { if p.date <= date { out += p.amount } }
+    out
+}

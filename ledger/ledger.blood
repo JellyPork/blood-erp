@@ -1,0 +1,105 @@
+/// Double-entry accounting. A [[Book]] holds accounts and entries, refuses an entry that doesn't
+/// balance, and reports from what it holds.
+namespace ledger
+
+pub enum Error {
+    BadAccount { code: str, reason: str },
+    BadCurrency { code: str, reason: str },
+    BadDate { reason: str },
+    NoAccount { code: str },
+    NoCurrency { code: str },
+    NoEntry { id: u64 },
+    /// The account takes no more lines.
+    Closed { code: str },
+    TooFewLines,
+    /// `line` counts from 0.
+    BadLine { line: u64, reason: str },
+    /// Debits minus credits, which should be 0.
+    Unbalanced { by: decimal.Decimal },
+    /// The book takes no entry on or before `until`.
+    Locked { until: std.time.Date },
+    DuplicateReference { reference: str, entry: u64 },
+    AlreadyReversed { by: u64 },
+    /// No income or expense is left to close.
+    NothingToClose,
+    /// The amounts no longer fit in 64 bits.
+    TooLarge,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .BadAccount { code, reason } => s.push("account '$code': $reason")
+            .BadCurrency { code, reason } => s.push("currency '$code': $reason")
+            .BadDate { reason } => s.push(reason)
+            .NoAccount { code } => s.push("there is no account '$code'")
+            .NoCurrency { code } => s.push("there is no currency '$code'")
+            .NoEntry { id } => s.push("there is no entry $id")
+            .Closed { code } => s.push("account '$code' is closed")
+            .TooFewLines => s.push("an entry needs at least two lines")
+            .BadLine { line, reason } => s.push("line $line: $reason")
+            .Unbalanced { by } => s.push("debits minus credits is $by, not 0")
+            .Locked { until } => s.push("the book is locked until $until")
+            .DuplicateReference { reference, entry } => s.push("entry $entry already has the reference '$reference'")
+            .AlreadyReversed { by } => s.push("entry $by already reverses it")
+            .NothingToClose => s.push("no income or expense to close")
+            .TooLarge => s.push("the amounts are too large for this book")
+        }
+    }
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Kind { Asset, Liability, Equity, Income, Expense }
+
+/// True for the kinds that a debit increases: assets and expenses.
+pub fn Kind.is_debit(k: Kind) -> bool { k == .Asset || k == .Expense }
+
+pub struct Account {
+    /// Its unique name in the book, such as `102.01`.
+    pub code: str,
+    pub name: str,
+    pub kind: Kind,
+    /// For an account held in another currency, such as a dollar bank account. Each of its lines then
+    /// needs a `foreign` amount in that currency.
+    pub currency: Option<str> = .None,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Side { Debit, Credit }
+
+/// An amount in a currency other than the book's.
+pub struct Foreign {
+    pub amount: decimal.Decimal,
+    pub currency: str,
+}
+
+pub struct Line {
+    pub account: str,
+    pub side: Side,
+    /// In the book's currency, and more than 0.
+    pub amount: decimal.Decimal,
+    /// The same amount in the currency it was agreed in. It is 0 for an exchange difference, which
+    /// changes what the money is worth but not how much there is.
+    pub foreign: Option<Foreign> = .None,
+}
+
+pub fn debit(account: str, amount: decimal.Decimal, foreign: Option<Foreign> = .None) -> Line {
+    Line { account: account.clone(), side: .Debit, amount, foreign: foreign.clone() }
+}
+
+pub fn credit(account: str, amount: decimal.Decimal, foreign: Option<Foreign> = .None) -> Line {
+    Line { account: account.clone(), side: .Credit, amount, foreign: foreign.clone() }
+}
+
+/// An entry in the book. It never changes: [[Book.reverse]] undoes it with another one.
+pub struct Entry {
+    /// Counts from 1, in the order of posting.
+    pub id: u64,
+    pub date: std.time.Date,
+    pub text: str,
+    pub reference: Option<str>,
+    pub lines: Vec<Line>,
+    pub reverses: Option<u64>,
+    /// True if [[Book.close]] made it, or if it reverses one of those.
+    pub closing: bool,
+}
