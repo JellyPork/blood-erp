@@ -8,7 +8,8 @@ Package {
         Dep { name: "erp.contacts", source: .Path { path: "../contacts" }, caps: [.Clock] }
         Dep { name: "erp.stock", source: .Path { path: "../stock" }, caps: [.Clock] }
         Dep { name: "erp.sales", source: .Path { path: "../sales" }, caps: [.Clock] }
-        Dep { name: "erp.suite", source: .Path { path: "../suite" }, caps: [.Clock] }
+        Dep { name: "erp.signin", source: .Path { path: "../signin" }, caps: [.Clock, .Random] }
+        Dep { name: "erp.suite", source: .Path { path: "../suite" }, caps: [.Clock, .Random] }
         Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
         Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }

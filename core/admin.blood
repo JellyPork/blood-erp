@@ -93,3 +93,59 @@ pub fn Session.history(s: Session, relation: str, limit: u32 = 100) -> Vec<Chang
     let all = s.can(HISTORY, true)?
     saved(try sql"SELECT h.id, to_char(h.at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS at, coalesce(u.login, '') AS user, h.relation, h.action, h.before, h.after FROM erp_history h LEFT JOIN erp_users u ON u.id = h.user_id WHERE h.relation = $relation AND ($all OR h.company = ${s.company}) ORDER BY h.id DESC LIMIT ${limit}".query_as<Change>())?
 }
+
+@derive(sql.Row)
+struct CompanyRow {
+    name: str,
+}
+
+/// The companies where a user has some role, sorted by name. It asks for no proof of who they are, like
+/// [[enter]].
+pub fn companies(login: str) -> Vec<str> needs { sql.Db } fails { Error } {
+    let out: Vec<str> = []
+    for c in saved(try sql"SELECT c.name FROM erp_companies c WHERE EXISTS (SELECT 1 FROM erp_users u JOIN erp_user_roles g ON g.user_id = u.id WHERE u.login = $login AND u.active AND (g.company = c.id OR g.company IS NULL)) ORDER BY c.name".query_as<CompanyRow>())? { out.push(c.name.clone()) }
+    out
+}
+
+@derive(sql.Row)
+pub struct User {
+    pub login: str,
+    pub name: str,
+    pub active: bool,
+}
+
+/// Every user, sorted by login. It needs [[ADMIN]], like the two that follow.
+pub fn Session.users(s: Session) -> Vec<User> needs { sql.Db } fails { Error } {
+    need_manager(s)?
+    saved(try sql"SELECT login, name, active FROM erp_users ORDER BY login".query_as<User>())?
+}
+
+@derive(sql.Row)
+pub struct Grant {
+    pub login: str,
+    pub role: str,
+    /// None means all companies.
+    pub company: Option<str>,
+}
+
+/// Every role that a user has.
+pub fn Session.grants(s: Session) -> Vec<Grant> needs { sql.Db } fails { Error } {
+    need_manager(s)?
+    saved(try sql"SELECT u.login, r.name AS role, c.name AS company FROM erp_user_roles g JOIN erp_users u ON u.id = g.user_id JOIN erp_roles r ON r.id = g.role LEFT JOIN erp_companies c ON c.id = g.company ORDER BY u.login, r.name, c.name".query_as<Grant>())?
+}
+
+@derive(sql.Row)
+pub struct Role {
+    pub name: str,
+    /// Such as `sales.order, sales.read`.
+    pub permissions: str,
+}
+
+pub fn Session.roles(s: Session) -> Vec<Role> needs { sql.Db } fails { Error } {
+    need_manager(s)?
+    saved(try sql"SELECT r.name, coalesce((SELECT string_agg(permission, ', ' ORDER BY permission) FROM erp_role_permissions WHERE role = r.id), '') AS permissions FROM erp_roles r ORDER BY r.name".query_as<Role>())?
+}
+
+fn need_manager(s: Session) needs { sql.Db } fails { Error } {
+    if !s.can(ADMIN, true)? { fail Error.Denied { permission: ADMIN } }
+}

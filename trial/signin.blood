@@ -1,0 +1,74 @@
+namespace trial
+
+fn word<T>(move r: Result<T, erp.signin.Error>) -> str { match move r { .Ok(_) => "ok", .Err(e) => "$e" } }
+
+fn signing_in(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio, std.sys.Random } fails { erp.Error, erp.signin.Error, sql.Error, std.sys.IoError } {
+    let wrong = "the user or the password is wrong"
+    let good = "correct horse battery"
+    ana.add_user("fede", "Fede")?
+    same(mut r, "without a password", word(try erp.signin.sign_in("fede", "")), wrong)?
+    let first = erp.signin.reset(ana, "fede")?
+    same(mut r, "temporary password", "${first.len()} ${first != erp.signin.reset_unchecked("ana")?}", "23 true")?
+    same(mut r, "reset nobody", word(try erp.signin.reset(ana, "nobody")), "there is no user 'nobody'")?
+    let beto = erp.enter("beto", "North")?
+    same(mut r, "clerk resets", word(try erp.signin.reset(beto, "ana")), "you need the permission 'erp.admin'")?
+    same(mut r, "unknown user", word(try erp.signin.sign_in("nobody", first)), wrong)?
+    same(mut r, "wrong password", word(try erp.signin.sign_in("fede", good)), wrong)?
+    let token = erp.signin.sign_in("fede", first)?
+    let v = erp.signin.visit(token)?
+    same(mut r, "visit", if v is .Some(x) { "${x.login} ${x.temporary} ${x.company is .None}" } else { "nobody" }, "fede true true")?
+    same(mut r, "false token", "${erp.signin.visit("x")? is .None} ${erp.signin.visit("")? is .None}", "true true")?
+
+    // What the table keeps is no token.
+    let kept = sql"SELECT token FROM erp_sessions ORDER BY started_at DESC LIMIT 1".scalar<str>()?
+    same(mut r, "kept token", "${kept == token} ${erp.signin.visit(kept)? is .None}", "false true")?
+
+    same(mut r, "short", word(try erp.signin.change(token, first, "short")), "use at least 12 characters: a few words are fine")?
+    same(mut r, "the same", word(try erp.signin.change(token, first, first)), "choose a different password")?
+    same(mut r, "wrong old one", word(try erp.signin.change(token, "x", good)), wrong)?
+    let other = erp.signin.sign_in("fede", first)?
+    let next = erp.signin.change(token, first, good)?
+    same(mut r, "others end", "${erp.signin.visit(token)? is .None} ${erp.signin.visit(other)? is .None} ${erp.signin.visit(next)? is .Some(_)}", "true true true")?
+    same(mut r, "old password", word(try erp.signin.sign_in("fede", first)), wrong)?
+    erp.signin.choose(next, "North")?
+    same(mut r, "company", if erp.signin.visit(next)? is .Some(x) { "${x.company ?? ""} ${x.temporary}" } else { "nobody" }, "North false")?
+
+    // The history knows who, and no hash.
+    let h = ana.history("erp_passwords", 1)?[0].clone()
+    same(mut r, "history", "${h.user} ${h.after.clone() ?? ""}", "fede {\"user_id\": ${sql"SELECT id FROM erp_users WHERE login = 'fede'".scalar<i64>()?}, \"temporary\": false}")?
+
+    // Sessions end.
+    for (what, change) in [("12 hours idle", "seen_at = now() - INTERVAL '12 hours'"), ("7 days", "started_at = now() - INTERVAL '7 days'")] {
+        let t = erp.signin.sign_in("fede", good)?
+        sql.exec_script("UPDATE erp_sessions SET $change")?
+        same(mut r, what, "${erp.signin.visit(t)? is .None}", "true")?
+    }
+    let t = erp.signin.sign_in("fede", good)?
+    ana.set_active("fede", false)?
+    same(mut r, "turned off", "${erp.signin.visit(t)? is .None} ${word(try erp.signin.sign_in("fede", good))}", "true $wrong")?
+    ana.set_active("fede", true)?
+    same(mut r, "on again", "${erp.signin.visit(t)? is .None}", "true")?
+    let u = erp.signin.sign_in("fede", good)?
+    erp.signin.sign_out(u)?
+    same(mut r, "signed out", "${erp.signin.visit(u)? is .None}", "true")?
+
+    // Five tries, then a wait that even the right password has to respect.
+    for _ in 0u64..5 { same(mut r, "try", word(try erp.signin.sign_in("fede", "x")), wrong)? }
+    let wait = "too many wrong passwords: wait a few minutes and try again"
+    same(mut r, "sixth", word(try erp.signin.sign_in("fede", good)), wait)?
+    sql.exec_script("UPDATE erp_sign_in_tries SET at = now() - INTERVAL '29 seconds'")?
+    same(mut r, "29 seconds", word(try erp.signin.sign_in("fede", good)), wait)?
+    sql.exec_script("UPDATE erp_sign_in_tries SET at = now() - INTERVAL '31 seconds'")?
+    same(mut r, "31 seconds, wrong", word(try erp.signin.sign_in("fede", "x")), wrong)?
+    sql.exec_script("UPDATE erp_sign_in_tries SET at = now() - INTERVAL '31 seconds'")?
+    same(mut r, "waits longer", word(try erp.signin.sign_in("fede", good)), wait)?
+    sql.exec_script("UPDATE erp_sign_in_tries SET at = now() - INTERVAL '61 seconds'")?
+    same(mut r, "after a minute", word(try erp.signin.sign_in("fede", good)), "ok")?
+
+    let late = erp.signin.reset(ana, "fede")?
+    sql.exec_script("UPDATE erp_passwords SET changed_at = now() - INTERVAL '8 days'")?
+    same(mut r, "late", word(try erp.signin.sign_in("fede", late)), "this temporary password is too old: ask for another one")?
+
+    same(mut r, "lists", "${ana.users()?.len() > 3} ${erp.companies("beto")?.len()} ${erp.companies("fede")?.len()} ${erp.companies("ana")?.len() > 2}", "true 1 0 true")?
+    same(mut r, "clerk lists users", match try beto.users() { .Ok(_) => "ok", .Err(e) => "$e" }, "you need the permission 'erp.admin'")?
+}

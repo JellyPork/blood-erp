@@ -15,6 +15,7 @@ Blood isn't Rust. Read `blood guide language` and `blood guide traps` before you
 | `stock/` | `erp.stock`: products, warehouses, moves at average cost |
 | `sales/` | `erp.sales`: quotes, orders, deliveries, invoices, payments |
 | `web/` | `erp.web`: pages over the packages; `web/run.sh` tests them with curl |
+| `signin/` | `erp.signin`: passwords, sessions, and the wait after wrong passwords |
 | `suite/` | `erp.suite`: the one list of migrations |
 | `trial/` | Tests `erp` and its modules against a real server |
 | `live/` | Tests `ledger.db` against a real server |
@@ -33,7 +34,8 @@ and `trial/run.sh` with the same address if you touched `db/`, or any `erp` pack
   `Session.act`, and checks that the session is at the right company.
 - Lock in this order, or two programs can wait for each other: `erp_sales_settings`,
   `erp_stock_settings`, then the book.
-- `web/` has no rules of its own. It has no sign-in, so it must never listen beyond 127.0.0.1. Look at
+- `web/` has no rules of its own. It speaks plain HTTP, so it must
+  never listen beyond 127.0.0.1. A form needs a `ticket`, and a button needs `may`. Look at
   a changed page in a browser: curl misses what a person can't click.
 - A new table gets `erp_track`, unless its rows never change and another tracked row names them.
 - Amounts are whole cents inside, so nothing is rounded. Decimals only appear at the edges.

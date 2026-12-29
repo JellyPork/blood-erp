@@ -48,11 +48,10 @@ pub fn create(s: erp.Session, currency: str, places: u8 = 2) -> Accounting needs
     Accounting { company: s.company(), store }
 }
 
-/// Opens the book of the session's company. It needs [[READ]].
+/// Opens the book of the session's company. It needs no permission, because it shows nothing by itself: a
+/// storekeeper has to open it so that a delivery can post its entry.
 pub fn open(s: erp.Session) -> Accounting needs { sql.Db } fails { Error } {
-    let store = act(s, READ, |tx: u64| -> ledger.db.Store {
-        provide { sql.InTx(tx) } { saved(try ledger.db.open(name_of(s)))? }
-    })?
+    let store = saved(try ledger.db.open(name_of(s)))?
     Accounting { company: s.company(), store }
 }
 

@@ -2,13 +2,14 @@
 Package {
     name: "erp.suite"
     version: "0.1.0"
-    caps: [.Clock]
+    caps: [.Clock, .Random]
     deps: [
         Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
         Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }
         Dep { name: "erp.contacts", source: .Path { path: "../contacts" }, caps: [.Clock] }
         Dep { name: "erp.stock", source: .Path { path: "../stock" }, caps: [.Clock] }
         Dep { name: "erp.sales", source: .Path { path: "../sales" }, caps: [.Clock] }
+        Dep { name: "erp.signin", source: .Path { path: "../signin" }, caps: [.Clock, .Random] }
         Dep { name: "ledger.db", source: .Path { path: "../db" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

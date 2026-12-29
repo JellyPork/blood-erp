@@ -1,0 +1,10 @@
+/// `erp.signin`: passwords and sessions for the users of `erp`.
+Package {
+    name: "erp.signin"
+    version: "0.1.0"
+    caps: [.Clock, .Random]
+    deps: [
+        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+    ]
+}

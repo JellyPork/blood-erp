@@ -1,0 +1,107 @@
+namespace erp.web
+
+/// The page of somebody who isn't in yet, or has nowhere to go.
+fn outside(title: str, problem: str, body: html.Html) -> html.Html {
+    html"""
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>$title</title><link rel="stylesheet" href="/style.css"></head>
+    <body><main class="narrow"><h1>$title</h1>${alert(problem)}$body</main></body></html>
+    """
+}
+
+fn sign_in_page(ticket: str, login: str, problem: str) -> http.Response {
+    http.Response.html(if problem.is_empty() { 200 } else { 422 }, outside("Sign in", problem, html"""
+    <form method="post" action="/sign-in">${hidden("ticket", ticket)}
+    <div class="fields down"><label>User<input name="login" value="$login" autocomplete="username" autocapitalize="none" required autofocus></label><label>Password<input type="password" name="password" autocomplete="current-password" required></label></div>
+    <button>Sign in</button></form>
+    <p class="note">If you forgot your password, an administrator can give you a temporary one.</p>
+    """))
+}
+
+fn account(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
+    let first = if p.temporary { html"<p>Your password is temporary. Choose your own to go on.</p>" } else { html.Html.empty() }
+    let companies: Vec<Choice> = []
+    for c in ok(try erp.companies(p.login))? { companies.push(option(c, c, p.company)) }
+    let move_to = if p.temporary || companies.len() < 2 { html.Html.empty() } else { html"<form class=\"card\" method=\"post\" action=\"/account/company\">${ticket(p)}<h2>Company</h2><div class=\"fields\"><label>Work in<select name=\"company\">$companies</select></label></div><button>Change company</button></form>" }
+    ("Your account", html"""
+    $first<form class="card" method="post" action="/account/password">${ticket(p)}<h2>Change your password</h2>
+    <div class="fields down"><label>Current password<input type="password" name="old" autocomplete="current-password" required></label><label>New password<input type="password" name="new" autocomplete="new-password" minlength="12" aria-describedby="rule" required></label><label>New password again<input type="password" name="again" autocomplete="new-password" minlength="12" required></label></div>
+    <p class="note" id="rule">At least 12 characters. A few words are fine. This signs you out everywhere else.</p>
+    <button>Change password</button></form>$move_to
+    <form method="post" action="/sign-out">${ticket(p)}<button class="plain">Sign out</button></form>
+    """)
+}
+
+const EVERYWHERE: str = "all companies"
+
+fn users(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
+    let grants = ok(try p.s.grants())?
+    let people: Vec<Choice> = []
+    let rows: Vec<html.Html> = []
+    for u in ok(try p.s.users())? {
+        people.push(option(u.login, u.login, ""))
+        let has: Vec<html.Html> = []
+        for g in grants {
+            if g.login != u.login { continue }
+            let where = g.company.clone() ?? ""
+            has.push(html"<form method=\"post\" action=\"/users/revoke\">${ticket(p)}${hidden("login", u.login)}${hidden("role", g.role)}${hidden("company", where)}${g.role}, ${g.company.clone() ?? EVERYWHERE} <button class=\"plain\" aria-label=\"Take ${g.role} from ${u.login}\">Take away</button></form>")
+        }
+        let turn = if u.active { ("off", "Turn off") } else { ("on", "Turn on") }
+        rows.push(html"<tr><td>${u.login}</td><td>${u.name}</td><td>$has</td><td><form method=\"post\" action=\"/users/reset\">${ticket(p)}${hidden("login", u.login)}<button class=\"plain\">New temporary password</button></form></td><td><form method=\"post\" action=\"/users/${turn.0}\">${ticket(p)}${hidden("login", u.login)}<button class=\"plain\">${turn.1}</button></form></td></tr>")
+    }
+    let roles: Vec<Choice> = []
+    let explained: Vec<html.Html> = []
+    for r in ok(try p.s.roles())? {
+        roles.push(option(r.name, r.name, "Seller"))
+        explained.push(html"<dt>${r.name}</dt><dd>${if r.permissions == "*" { "everything" } else { r.permissions.clone() }}</dd>")
+    }
+    let companies: Vec<Choice> = []
+    for c in ok(try erp.companies(p.login))? { companies.push(option(c, c, p.company)) }
+    companies.push(option("", "All companies", "-"))
+    ("Users", html"""
+    <div class="wide"><table><thead><tr><th>User</th><th>Name</th><th>Roles</th><th>Password</th><th>Access</th></tr></thead><tbody>$rows</tbody></table></div>
+    <form class="card" method="post" action="/users/add">${ticket(p)}<h2>Add a user</h2><div class="fields"><label>User<input name="login" autocapitalize="none" autocomplete="off" required></label><label>Name<input name="name" autocomplete="off" required></label><label>Role<select name="role">$roles</select></label><label>In<select name="company">$companies</select></label></div><button>Add user</button></form>
+    <form class="card" method="post" action="/users/grant">${ticket(p)}<h2>Give another role</h2><div class="fields"><label>User<select name="login">$people</select></label><label>Role<select name="role">$roles</select></label><label>In<select name="company">$companies</select></label></div><button>Give role</button></form>
+    <h2>What each role allows</h2><dl class="roles">$explained</dl>
+    """)
+}
+
+/// What a form of [[users]] asks. It returns the page to show.
+fn manage_users(p: Page, action: str, form: [(str, str)]) -> Done needs { sql.Db, std.sys.Random } fails { Problem } {
+    let login = field(form, "login")
+    let role = field(form, "role")
+    let company = optional(form, "company")
+    match action {
+        "add" => {
+            // All of it or nothing, so that no user is left without a role.
+            let tx = ok(try erp.begin_as(p.s, erp.ADMIN, true))?
+            let committed = false
+            defer { if !committed { erp.undo(tx.id()) } }
+            let made = provide { sql.InTx(tx.id()) } {
+                ok(try p.s.add_user(login, field(form, "name")))?
+                ok(try p.s.grant(login, role, company))?
+                ok(try erp.signin.reset(p.s, login))?
+            }
+            ok(try erp.commit_as(tx))?
+            committed = true
+            return shown(login, made)
+        }
+        "reset" => return shown(login, ok(try erp.signin.reset(p.s, login))?)
+        "grant" => ok(try p.s.grant(login, role, company))?
+        "revoke" => ok(try p.s.revoke(login, role, company))?
+        "off" => ok(try p.s.set_active(login, false))?
+        "on" => ok(try p.s.set_active(login, true))?
+        _ => fail Problem { text: "there is no such action" }
+    }
+    .Go { to: "/users" }
+}
+
+fn shown(login: str, password: str) -> Done {
+    .Show { title: "Temporary password", body: html"""
+    <p>Give this to <strong>$login</strong>. It works for 7 days, and they have to change it when they sign in.</p>
+    <p class="secret">$password</p>
+    <p class="note">You can't see it again after you leave this page.</p>
+    <p><a class="button" href="/users">Back to users</a></p>
+    """ }
+}

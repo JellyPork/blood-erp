@@ -1,0 +1,248 @@
+/// Passwords and sessions for the users of [[erp]]. An administrator adds people, and nobody signs up.
+/// Everybody starts with a temporary password that this package makes, and has to change it.
+///
+/// Passwords are kept as Argon2id hashes, and sessions as the hash of their token. The Argon2 of Blood
+/// has had no audit.
+namespace erp.signin
+
+pub enum Error {
+    Core { cause: erp.Error },
+    /// The login or the password. It doesn't say which.
+    Wrong,
+    /// Too many wrong passwords for this login.
+    Wait,
+    /// The temporary password wasn't used in time.
+    Expired,
+    BadPassword { reason: str },
+    /// The system gave no random numbers.
+    NoRandom,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .Wrong => s.push("the user or the password is wrong")
+            .Wait => s.push("too many wrong passwords: wait a few minutes and try again")
+            .Expired => s.push("this temporary password is too old: ask for another one")
+            .BadPassword { reason } => s.push(reason)
+            .NoRandom => s.push("the system gave no random numbers")
+        }
+    }
+}
+
+/// It goes after the tables of `erp`. The history says who changed a password, and never the hash.
+pub const SCHEMA: str = r#"
+CREATE TABLE erp_passwords (
+    user_id BIGINT PRIMARY KEY REFERENCES erp_users,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    memory BIGINT NOT NULL,
+    rounds BIGINT NOT NULL,
+    temporary BOOLEAN NOT NULL,
+    changed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE erp_sessions (
+    token TEXT PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES erp_users,
+    company TEXT,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seen_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX erp_sessions_user ON erp_sessions (user_id);
+
+CREATE TABLE erp_sign_in_tries (
+    login TEXT PRIMARY KEY,
+    tries BIGINT NOT NULL,
+    at TIMESTAMPTZ NOT NULL
+);
+
+CREATE FUNCTION erp_record_password() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    INSERT INTO erp_history (user_id, company, relation, action, after) VALUES (
+        nullif(current_setting('erp.user', true), '')::BIGINT,
+        nullif(current_setting('erp.company', true), '')::BIGINT,
+        'erp_passwords', lower(TG_OP), jsonb_build_object('user_id', NEW.user_id, 'temporary', NEW.temporary));
+    RETURN NULL;
+END
+$body$;
+CREATE TRIGGER erp_record_password AFTER INSERT OR UPDATE ON erp_passwords
+    FOR EACH ROW EXECUTE FUNCTION erp_record_password();
+
+CREATE FUNCTION erp_end_sessions() RETURNS trigger LANGUAGE plpgsql AS $body$
+BEGIN
+    DELETE FROM erp_sessions WHERE user_id = NEW.id;
+    RETURN NULL;
+END
+$body$;
+CREATE TRIGGER erp_end_sessions AFTER UPDATE ON erp_users
+    FOR EACH ROW WHEN (NOT NEW.active) EXECUTE FUNCTION erp_end_sessions();
+"#
+
+/// What one password costs, as OWASP recommends for Argon2id: 19 MiB and 2 rounds.
+const MEMORY: u32 = 19456
+const ROUNDS: u32 = 2
+
+/// Gives a user a new temporary password, which works for 7 days, and ends their sessions. Show it once:
+/// nobody can read it again. It needs `erp.admin`.
+pub fn reset(s: erp.Session, login: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let made = temporary()?
+    let tx = admitted(try erp.begin_as(s, erp.ADMIN, true))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    provide { sql.InTx(tx.id()) } { store(login, made, true)? }
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    made
+}
+
+/// [[reset]] for whoever runs a program on the server. It asks for no proof, so never offer it in a page.
+pub fn reset_unchecked(login: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let made = temporary()?
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } { store(login, made, true)? }
+    })?
+    made
+}
+
+/// Checks a password and starts a session. It returns the token, which goes in a cookie. After 5 wrong
+/// passwords, a login waits 30 seconds, then a minute, and so on up to 15 minutes. So somebody else can
+/// make a user wait.
+pub fn sign_in(login: str, password: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let user = check(login, password)?
+    let token = std.enc.hex_str(random(32)?)
+    let _ = saved(try sql"DELETE FROM erp_sessions WHERE NOT (seen_at > now() - INTERVAL '12 hours' AND started_at > now() - INTERVAL '7 days')".exec())?
+    let _ = saved(try sql"INSERT INTO erp_sessions (token, user_id) VALUES (${key_of(token)}, $user)".exec())?
+    token
+}
+
+@derive(sql.Row)
+pub struct Visit {
+    pub login: str,
+    pub name: str,
+    /// They have to use [[change]] before anything else.
+    pub temporary: bool,
+    /// The last one that [[choose]] got.
+    pub company: Option<str>,
+}
+
+/// Who has this token, or none if the session ended. It ends after 12 hours without use, after 7 days,
+/// when the password changes, and when the user is turned off.
+pub fn visit(token: str) -> Option<Visit> needs { sql.Db } fails { Error } {
+    let key = key_of(token)
+    let found = saved(try sql"SELECT u.login, u.name, p.temporary, s.company FROM erp_sessions s JOIN erp_users u ON u.id = s.user_id JOIN erp_passwords p ON p.user_id = u.id WHERE s.token = $key AND u.active AND s.seen_at > now() - INTERVAL '12 hours' AND s.started_at > now() - INTERVAL '7 days'".query_opt<Visit>())?
+    if found is .Some(_) {
+        let _ = saved(try sql"UPDATE erp_sessions SET seen_at = now() WHERE token = $key AND seen_at < now() - INTERVAL '1 minute'".exec())?
+    }
+    found
+}
+
+/// Remembers in which company the user works. It gives no right to it: [[erp.enter]] checks that.
+pub fn choose(token: str, company: str) needs { sql.Db } fails { Error } {
+    let _ = saved(try sql"UPDATE erp_sessions SET company = $company WHERE token = ${key_of(token)}".exec())?
+}
+
+pub fn sign_out(token: str) needs { sql.Db } fails { Error } {
+    let _ = saved(try sql"DELETE FROM erp_sessions WHERE token = ${key_of(token)}".exec())?
+}
+
+/// Changes the password of whoever has this token, and returns the token of a new session. All the
+/// others of this user end.
+pub fn change(token: str, old: str, new: str) -> str needs { sql.Db, std.sys.Random } fails { Error } {
+    let .Some(v) = visit(token)? else { fail Error.Wrong }
+    if new.char_count() < 12 { fail Error.BadPassword { reason: "use at least 12 characters: a few words are fine" } }
+    if new.len() > 1000 { fail Error.BadPassword { reason: "that password is too long" } }
+    if new == old || new.lower() == v.login.lower() { fail Error.BadPassword { reason: "choose a different password" } }
+    let user = check(v.login, old)?
+    let next = std.enc.hex_str(random(32)?)
+    transact(|tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"SELECT set_config('erp.user', ${"$user"}, true)".exec())?
+            store(v.login, new, false)?
+            let _ = saved(try sql"INSERT INTO erp_sessions (token, user_id, company) VALUES (${key_of(next)}, $user, ${v.company})".exec())?
+        }
+    })?
+    next
+}
+
+@derive(sql.Row)
+struct Stored {
+    user_id: i64,
+    salt: str,
+    hash: str,
+    memory: u32,
+    rounds: u32,
+    late: bool,
+}
+
+/// The id of the user, if the password is right. Each try is counted before the check, in one step, so
+/// that many at once can't get around the wait.
+fn check(login: str, password: str) -> i64 needs { sql.Db } fails { Error } {
+    if login.len() > 200 || password.len() > 1000 { fail Error.Wrong }
+    let _ = saved(try sql"DELETE FROM erp_sign_in_tries WHERE at < now() - INTERVAL '1 day'".exec())?
+    let counted = saved(try sql"INSERT INTO erp_sign_in_tries AS t (login, tries, at) VALUES ($login, 1, now()) ON CONFLICT (login) DO UPDATE SET tries = t.tries + 1, at = now() WHERE t.tries < 5 OR t.at + least(900, 30 * 2 ^ least(t.tries - 5, 10)) * INTERVAL '1 second' <= now() RETURNING tries".scalar_opt<i64>())?
+    if counted is .None { fail Error.Wait }
+    let row = saved(try sql"SELECT p.user_id, p.salt, p.hash, p.memory, p.rounds, p.temporary AND p.changed_at < now() - INTERVAL '7 days' AS late FROM erp_passwords p JOIN erp_users u ON u.id = p.user_id WHERE u.login = $login AND u.active".query_opt<Stored>())?
+    let .Some(x) = row else {
+        // Take as long as with a user that exists.
+        let _ = hash(password, "00000000000000000000000000000000", MEMORY, ROUNDS)?
+        fail Error.Wrong
+    }
+    let got = hash(password, x.salt, x.memory, x.rounds)?
+    if !std.crypto.ct_eq(got, x.hash) { fail Error.Wrong }
+    let _ = saved(try sql"DELETE FROM erp_sign_in_tries WHERE login = $login".exec())?
+    if x.late { fail Error.Expired }
+    x.user_id
+}
+
+/// Saves a password and ends the sessions of the user. It has to run in a transaction.
+fn store(login: str, password: str, temporary: bool) needs { sql.Db, std.sys.Random } fails { Error } {
+    let salt = std.enc.hex_str(random(16)?)
+    let made = hash(password, salt, MEMORY, ROUNDS)?
+    let user = saved(try sql"INSERT INTO erp_passwords AS p (user_id, salt, hash, memory, rounds, temporary) SELECT id, $salt, $made, $MEMORY, $ROUNDS, $temporary FROM erp_users WHERE login = $login ON CONFLICT (user_id) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, memory = excluded.memory, rounds = excluded.rounds, temporary = excluded.temporary, changed_at = now() RETURNING user_id".scalar_opt<i64>())?
+    let .Some(user) = user else { fail Error.Core { cause: .NoUser { login: login.clone() } } }
+    let _ = saved(try sql"DELETE FROM erp_sessions WHERE user_id = $user".exec())?
+    let _ = saved(try sql"DELETE FROM erp_sign_in_tries WHERE login = $login".exec())?
+}
+
+/// `salt` is hexadecimal text, and its characters are the salt.
+fn hash(password: str, salt: str, memory: u32, rounds: u32) -> str fails { Error } {
+    let made = std.crypto.argon2id(password, salt, memory, rounds, 1, 32) catch { _ => fail Error.Wrong }
+    std.enc.hex_str(made)
+}
+
+/// 80 random bits, such as `3f9ac-01b7e-77d20-c4e1b`.
+fn temporary() -> str needs { std.sys.Random } fails { Error } {
+    let x = std.enc.hex_str(random(10)?)
+    "${x[0..5]}-${x[5..10]}-${x[10..15]}-${x[15..20]}"
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } { std.sys.Random.bytes(n) catch { _ => fail Error.NoRandom } }
+
+/// What the database keeps of a token, so that reading the table lets nobody in.
+fn key_of(token: str) -> str { std.enc.hex_32(std.crypto.sha256(token)) }
+
+@inline
+fn transact(body: |u64| -> () from { body } fails E) needs { sql.Db } fails { Error, E } {
+    let tx = saved(try sql.Db.begin(.Immediate))?
+    let committed = false
+    defer { if !committed { erp.undo(tx) } }
+    body(tx)?
+    saved(try sql.Db.commit(tx))?
+    committed = true
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: .Database { cause } }
+    }
+}

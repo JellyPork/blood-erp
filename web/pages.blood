@@ -3,9 +3,10 @@ namespace erp.web
 /// The forms that were sent. Each one works once, so a double click pays only once.
 struct Forms { next: u64, sent: Map<str, bool> }
 
-/// Serves `company` as the user of `s`. It answers only when the browser asked for this machine by name,
-/// and takes only forms signed with `secret`, so that another web page can neither read nor send any.
-pub layer Pages(s: erp.Session, company: str, login: str, move secret: Vec<u8>): http.App needs { sql.Db } {
+/// Serves the pages at `origin`, such as `https://erp.example.com`, and as nobody until they sign in. It
+/// answers only to that name, and takes only forms that it gave to the same session, so that a page of
+/// somebody else can neither read nor send any.
+pub layer Pages(origin: str, move secret: Vec<u8>): http.App needs { sql.Db, std.sys.Random } {
     let forms: std.sync.Shared<std.sync.Mutex<Forms>> = std.sync.Shared.new_mutex<Forms>(Forms { next: 0, sent: Map<str, bool>.new() })
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
@@ -18,6 +19,13 @@ pub layer Pages(s: erp.Session, company: str, login: str, move secret: Vec<u8>):
         b.add(.Get, "/contacts", 6)?
         b.add(.Get, "/stock", 7)?
         b.add(.Get, "/book", 8)?
+        b.add(.Get, "/sign-in", 9)?
+        b.add(.Get, "/account", 10)?
+        b.add(.Get, "/users", 11)?
+        b.add(.Post, "/sign-in", 25)?
+        b.add(.Post, "/sign-out", 26)?
+        b.add(.Post, "/account/{action}", 27)?
+        b.add(.Post, "/users/{action}", 28)?
         b.add(.Post, "/orders/new", 20)?
         b.add(.Post, "/orders/{n}/{action}", 21)?
         b.add(.Post, "/invoices/{n}/{action}", 22)?
@@ -26,36 +34,127 @@ pub layer Pages(s: erp.Session, company: str, login: str, move secret: Vec<u8>):
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        // Any other name means that a page of somebody else points here.
-        let host = req.header("host") ?? ""
-        if host != "127.0.0.1" && host != "localhost" && !host.starts_with("127.0.0.1:") && !host.starts_with("localhost:") {
-            return http.Response.text(421, "open it as http://127.0.0.1\n")
-        }
-        if req.route_id == 1 { return http.Response.text(200, STYLE.clone()).with_content_type("text/css; charset=utf-8") }
-        if http.unmatched_response(req) is .Some(answer) { return answer }
-
-        let number = std.sync.Shared.with_mutex(forms, { mut f => f.next += 1; f.next })
-        let page = Page { s, company: company.clone(), login: login.clone(), ticket: http.Cookie.sign(secret, "$number") }
-        let first = req.param(0) ?? ""
-        let answer = if req.route_id < 20 { show(page, req.route_id, first, "", []) } else {
-            let form = http.Form.parse(http.text(req.body_bytes(), 0, req.body_bytes().len()) ?? "")
-            let ticket = http.Form.get_cloned(form, "ticket") ?? ""
-            let fresh = http.Cookie.verify(secret, ticket) is .Some(_) && std.sync.Shared.with_mutex(forms, { mut f =>
-                let new = f.sent.lookup(ticket) is .None
-                f.sent.insert(ticket.clone(), true)
-                new
-            })
-            let done: Result<str, Problem> = if fresh { try act(s, req.route_id, first, req.param(1) ?? "", form) } else {
-                .Err(Problem { text: "This form was already sent, or is too old. Check what happened before you send it again." })
-            }
-            match move done {
-                .Ok(to) => http.Response.empty(303).with_header("Location", to)
-                .Err(e) => show(page, form_of(req.route_id), first, e.text, form)
-            }
-        }
+        let answer = try { answer(origin, secret, forms, req)? } catch { e => http.Response.html(500, outside("Not available", e.text, html.Html.empty())) }
         answer.with_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
-            .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "no-referrer").with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff").with_header("Referrer-Policy", "same-origin").with_header("Cache-Control", "no-store")
     }
+}
+
+const STALE: str = "This form was already sent, or is too old. Check what happened before you send it again."
+
+fn answer(origin: str, secret: [u8], forms: std.sync.Shared<std.sync.Mutex<Forms>>, req: http.Request) -> http.Response
+    needs { sql.Db, std.sys.Random } fails { Problem }
+{
+    // Any other name means that a page of somebody else points here.
+    let host = req.header("host") ?? ""
+    let secure = origin.starts_with("https://")
+    if "http://$host" != origin && "https://$host" != origin { return http.Response.text(421, "open it as $origin\n") }
+    if req.route_id == 1 { return http.Response.text(200, STYLE.clone()).with_content_type("text/css; charset=utf-8") }
+    if http.unmatched_response(req) is .Some(answer) { return answer }
+    // A browser says which site a form comes from.
+    if req.route_id >= 20 && req.header("origin") is .Some(from) && from != origin { return http.Response.text(403, "this form comes from another site\n") }
+
+    let cookie = if secure { "__Host-erp" } else { "erp" }
+    let token = http.Cookie.get(req.header("cookie") ?? "", cookie) ?? ""
+    let visit = if token.is_empty() { Option<erp.signin.Visit>.None } else { ok(try erp.signin.visit(token))? }
+
+    // A ticket is good for one form of one session.
+    let owner = if visit is .Some(_) { std.enc.hex_32(std.crypto.sha256(token)) } else { "nobody" }
+    let number = std.sync.Shared.with_mutex(forms, { mut f => f.next += 1; f.next })
+    let ticket = http.Cookie.sign(secret, "$number $owner")
+    let form = if req.route_id < 20 { Vec<(str, str)>.new() } else { http.Form.parse(http.text(req.body_bytes(), 0, req.body_bytes().len()) ?? "") }
+    let sent = http.Form.get_cloned(form, "ticket") ?? ""
+    let fresh = http.Cookie.verify(secret, sent) is .Some(x) && x.ends_with(" $owner") && std.sync.Shared.with_mutex(forms, { mut f =>
+        let new = f.sent.lookup(sent) is .None
+        f.sent.insert(sent.clone(), true)
+        new
+    })
+
+    let .Some(v) = visit else {
+        if req.route_id == 9 { return sign_in_page(ticket, "", "") }
+        if req.route_id != 25 { return go("/sign-in") }
+        let login = field(form, "login")
+        if !fresh { return sign_in_page(ticket, login, "This page was too old. Try again.") }
+        // A password keeps its spaces.
+        return match try erp.signin.sign_in(login, http.Form.get_cloned(form, "password") ?? "") {
+            .Ok(made) => with_token(go("/"), cookie, made, secure)?
+            .Err(e) => sign_in_page(ticket, login, "$e")
+        }
+    }
+    if req.route_id == 9 || req.route_id == 25 { return go("/") }
+    if req.route_id == 26 {
+        if fresh { ok(try erp.signin.sign_out(token))? }
+        return with_token(go("/sign-in"), cookie, "", secure)?
+    }
+
+    let companies = ok(try erp.companies(v.login))?
+    if companies.is_empty() {
+        return http.Response.html(403, outside("No access", "", html"<p>You have no role in any company yet. Ask an administrator.</p><form method=\"post\" action=\"/sign-out\">${hidden("ticket", ticket)}<button>Sign out</button></form>"))
+    }
+    let company = v.company.clone() ?? ""
+    if !companies.contains(company) { company = companies[0].clone() }
+    let s = ok(try erp.enter(v.login, company))?
+    let page = Page { s, company, login: v.login.clone(), ticket, temporary: v.temporary, nav: nav(s, v.temporary)? }
+    let first = req.param(0) ?? ""
+    if v.temporary && req.route_id != 10 && !(req.route_id == 27 && first == "password") { return go("/account") }
+    if req.route_id < 20 { return show(page, req.route_id, first, "", []) }
+
+    let done: Result<Done, Problem> = if !fresh { .Err(Problem { text: STALE.clone() }) } else {
+        try {
+            match req.route_id {
+                27 => change_account(page, token, first, form)?
+                28 => manage_users(page, first, form)?
+                _ => Done.Go { to: act(s, req.route_id, first, req.param(1) ?? "", form)? }
+            }
+        }
+    }
+    match move done {
+        .Ok(.Go { to }) => go(to)
+        .Ok(.Show { title, body }) => http.Response.html(200, frame(page, title, "", body))
+        .Ok(.Token { token: made }) => with_token(go("/"), cookie, made, secure)?
+        .Err(e) => show(page, form_of(req.route_id), first, e.text, form)
+    }
+}
+
+/// What to do after a form.
+enum Done {
+    Go { to: str },
+    Show { title: str, body: html.Html },
+    /// The session has another token now.
+    Token { token: str },
+}
+
+fn go(to: str) -> http.Response { http.Response.empty(303).with_header("Location", to) }
+
+/// Puts the token in the browser, or takes it out if it is empty.
+fn with_token(move r: http.Response, cookie: str, token: str, secure: bool) -> http.Response fails { Problem } {
+    let age: Option<u64> = if token.is_empty() { .Some(0) } else { .Some(7 * 24 * 3600) }
+    let .Some(line) = http.Cookie.format(cookie, token, http.CookieOptions { secure, max_age: age }) else { fail Problem { text: "can't make a cookie" } }
+    r.with_added_header("Set-Cookie", line)
+}
+
+fn change_account(p: Page, token: str, action: str, form: [(str, str)]) -> Done needs { sql.Db, std.sys.Random } fails { Problem } {
+    if action == "company" {
+        let company = field(form, "company")
+        let _ = ok(try erp.enter(p.login, company))?
+        ok(try erp.signin.choose(token, company))?
+        return .Go { to: "/" }
+    }
+    if action != "password" { fail Problem { text: "there is no such action" } }
+    let new = http.Form.get_cloned(form, "new") ?? ""
+    if new != (http.Form.get_cloned(form, "again") ?? "") { fail Problem { text: "the two new passwords are different" } }
+    .Token { token: ok(try erp.signin.change(token, http.Form.get_cloned(form, "old") ?? "", new))? }
+}
+
+/// Links to what this user can read.
+fn nav(s: erp.Session, temporary: bool) -> html.Html needs { sql.Db } fails { Problem } {
+    if temporary { return html.Html.empty() }
+    let links: Vec<html.Html> = []
+    for (permission, path, name) in [("sales.read", "/", "Orders"), ("sales.read", "/invoices", "Invoices"), ("contacts.read", "/contacts", "Contacts"), ("stock.read", "/stock", "Stock"), ("accounting.read", "/book", "Book")] {
+        if ok(try s.can(permission))? { links.push(html"<a href=\"$path\">$name</a>") }
+    }
+    if ok(try s.can(erp.ADMIN, true))? { links.push(html"<a href=\"/users\">Users</a>") }
+    html"$links"
 }
 
 /// The page that has the form of a POST route.
@@ -65,6 +164,8 @@ fn form_of(route: u32) -> u32 {
         21 => 3
         22 => 5
         23 => 6
+        27 => 10
+        28 => 11
         _ => 7
     }
 }
@@ -74,7 +175,13 @@ struct Page {
     company: str,
     login: str,
     ticket: str,
+    /// They have to change their password first.
+    temporary: bool,
+    nav: html.Html,
 }
+
+/// Whether to show a form. The packages check it again when it is sent.
+fn may(p: Page, permission: str) -> bool needs { sql.Db } fails { Problem } { ok(try p.s.can(permission))? }
 
 /// A page. After a refused form it says why in `problem`, and `form` has what was written.
 fn show(p: Page, route: u32, id: str, problem: str, form: [(str, str)]) -> http.Response needs { sql.Db } {
@@ -87,27 +194,29 @@ fn show(p: Page, route: u32, id: str, problem: str, form: [(str, str)]) -> http.
         5 => invoice(p, number_of(id)?)?
         6 => contacts(p)?
         7 => stock(p)?
+        10 => account(p)?
+        11 => users(p)?
         _ => book(p)?
         }
     }
     match move made {
         .Ok((title, body)) => http.Response.html(if problem.is_empty() { 200 } else { 422 }, frame(p, title, problem, body))
-        .Err(e) => http.Response.html(404, frame(p, "Not available", if problem.is_empty() { e.text.clone() } else { problem.clone() }, html.Html.empty()))
+        .Err(e) => http.Response.html(if problem.is_empty() { 404 } else { 422 }, frame(p, "Not available", if problem.is_empty() { e.text.clone() } else { problem.clone() }, html.Html.empty()))
     }
 }
 
 fn frame(p: Page, title: str, problem: str, body: html.Html) -> html.Html {
-    let alert = if problem.is_empty() { html.Html.empty() } else { html"<p class=\"alert\" role=\"alert\">$problem</p>" }
     html"""
     <!DOCTYPE html>
     <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>$title · ${p.company}</title><link rel="stylesheet" href="/style.css"></head>
     <body><header><strong>${p.company}</strong>
-    <nav><a href="/">Orders</a><a href="/invoices">Invoices</a><a href="/contacts">Contacts</a><a href="/stock">Stock</a><a href="/book">Book</a></nav>
-    <span>${p.login}</span></header>
-    <main><h1>$title</h1>$alert$body</main></body></html>
+    <nav aria-label="Main">${p.nav}</nav><a href="/account">${p.login}</a></header>
+    <main><h1>$title</h1>${alert(problem)}$body</main></body></html>
     """
 }
+
+fn alert(problem: str) -> html.Html { if problem.is_empty() { html.Html.empty() } else { html"<p class=\"alert\" role=\"alert\">$problem</p>" } }
 
 fn orders(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
     let list = ok(try erp.sales.orders(p.s))?
@@ -119,7 +228,8 @@ fn orders(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
     let table = if rows.is_empty() { html"<p class=\"empty\">No orders yet. Add a customer and a product, then write a quote.</p>" } else {
         html"<div class=\"wide\"><table><thead><tr><th>Order</th><th>Date</th><th>Customer</th><th>State</th><th>Left to do</th></tr></thead><tbody>$rows</tbody></table></div>"
     }
-    ("Orders", html"<p><a class=\"button\" href=\"/orders/new\">New quote</a></p>$table")
+    let new = if may(p, "sales.order")? { html"<p><a class=\"button\" href=\"/orders/new\">New quote</a></p>" } else { html.Html.empty() }
+    ("Orders", html"$new$table")
 }
 
 const LINES: u64 = 6
@@ -167,19 +277,20 @@ fn order(p: Page, n: i64) -> (str, html.Html) needs { sql.Db } fails { Problem }
         if !uninvoiced.is_zero() { to_invoice.push(html"<label>${l.text}<input class=\"n\" name=\"q${l.position}\" value=\"${"$uninvoiced"}\" inputmode=\"decimal\"></label>") }
     }
     let forms: Vec<html.Html> = []
-    if o.state == "quote" { forms.push(html"<form method=\"post\" action=\"/orders/$n/confirm\">${ticket(p)}<button>Confirm order</button></form>") }
-    if o.state == "confirmed" && !to_deliver.is_empty() {
+    if o.state == "quote" && may(p, "sales.order")? { forms.push(html"<form method=\"post\" action=\"/orders/$n/confirm\">${ticket(p)}<button>Confirm order</button></form>") }
+    if o.state == "confirmed" && !to_deliver.is_empty() && may(p, "stock.move")? {
         let places: Vec<Choice> = []
         for w in ok(try erp.stock.warehouses(p.s))? { places.push(option(w.code, w.name, "")) }
         forms.push(html"<form class=\"card\" method=\"post\" action=\"/orders/$n/deliver\">${ticket(p)}<h2>Deliver</h2><div class=\"fields\">$to_deliver<label>From<select name=\"warehouse\">$places</select></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Deliver</button></form>")
     }
-    if o.state == "confirmed" && !to_invoice.is_empty() {
+    if o.state == "confirmed" && !to_invoice.is_empty() && may(p, "sales.invoice")? {
         forms.push(html"<form class=\"card\" method=\"post\" action=\"/orders/$n/invoice\">${ticket(p)}<h2>Invoice</h2><div class=\"fields\">$to_invoice<label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label><label>Due<input type=\"date\" name=\"due\" value=\"$day\" required></label></div><button>Invoice</button></form>")
     }
-    if o.state != "cancelled" && !started { forms.push(html"<form method=\"post\" action=\"/orders/$n/cancel\">${ticket(p)}<button class=\"plain\">Cancel order</button></form>") }
+    if o.state != "cancelled" && !started && may(p, "sales.order")? { forms.push(html"<form method=\"post\" action=\"/orders/$n/cancel\">${ticket(p)}<button class=\"plain\">Cancel order</button></form>") }
     let sent: Vec<html.Html> = []
+    let can_return = may(p, "stock.adjust")?
     for d in ok(try erp.sales.deliveries(p.s, n))? {
-        let back = if d.returned { html"returned" } else { html"<form method=\"post\" action=\"/orders/$n/return\">${ticket(p)}<input type=\"hidden\" name=\"move\" value=\"${d.id}\"><input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Take back today</button></form>" }
+        let back = if d.returned { html"returned" } else if !can_return { html.Html.empty() } else { html"<form method=\"post\" action=\"/orders/$n/return\">${ticket(p)}<input type=\"hidden\" name=\"move\" value=\"${d.id}\"><input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Take back today</button></form>" }
         sent.push(html"<tr><td>${d.date}</td><td>${o.lines[d.line.to_u64() - 1].text}</td><td class=\"n\">${d.quantity}</td><td>$back</td></tr>")
     }
     let deliveries = if sent.is_empty() { html.Html.empty() } else { html"<h2>Deliveries</h2><div class=\"wide\"><table><thead><tr><th>Date</th><th>Line</th><th class=\"n\">Quantity</th><th></th></tr></thead><tbody>$sent</tbody></table></div>" }
@@ -223,16 +334,17 @@ fn invoice(p: Page, n: i64) -> (str, html.Html) needs { sql.Db } fails { Problem
     let rows: Vec<html.Html> = []
     for l in i.lines { rows.push(html"<tr><td>${l.text}</td><td class=\"n\">${l.quantity}</td><td class=\"n\">${l.price}</td><td class=\"n\">${l.discount}</td><td>${l.tax}</td><td class=\"n\">${l.net}</td></tr>") }
     let paid: Vec<html.Html> = []
+    let collects = may(p, "sales.collect")?
     for x in i.payments {
-        let back = if x.undone { html.Html.empty() } else { html"<form method=\"post\" action=\"/invoices/$n/unpay\">${ticket(p)}<input type=\"hidden\" name=\"payment\" value=\"${x.id}\"><input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Take back today</button></form>" }
+        let back = if x.undone || !collects { html.Html.empty() } else { html"<form method=\"post\" action=\"/invoices/$n/unpay\">${ticket(p)}<input type=\"hidden\" name=\"payment\" value=\"${x.id}\"><input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Take back today</button></form>" }
         paid.push(html"<tr><td>${x.date}</td><td class=\"n\">${x.amount}</td><td>${x.account}</td><td>${x.reference.clone() ?? ""}</td><td>$back</td></tr>")
     }
     let payments = if paid.is_empty() { html.Html.empty() } else { html"<h2>Payments</h2><div class=\"wide\"><table><thead><tr><th>Date</th><th class=\"n\">Amount</th><th>Account</th><th>Reference</th><th></th></tr></thead><tbody>$paid</tbody></table></div>" }
     let forms: Vec<html.Html> = []
-    if !i.head.credited && !decimal_of(i.head.owed, "it")?.is_zero() {
+    if collects && !i.head.credited && !decimal_of(i.head.owed, "it")?.is_zero() {
         forms.push(html"<form class=\"card\" method=\"post\" action=\"/invoices/$n/pay\">${ticket(p)}<h2>Record a payment</h2><div class=\"fields\"><label>Amount<input class=\"n\" name=\"amount\" value=\"${i.head.owed}\" inputmode=\"decimal\" required></label><label>Into account<input name=\"account\" value=\"102\" required></label><label>Reference<input name=\"reference\"></label><label>Date<input type=\"date\" name=\"date\" value=\"$day\" required></label></div><button>Record payment</button></form>")
     }
-    if !i.head.credited && decimal_of(i.head.paid, "it")?.is_zero() { forms.push(html"<form method=\"post\" action=\"/invoices/$n/credit\">${ticket(p)}<input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Credit the whole invoice today</button></form>") }
+    if !i.head.credited && decimal_of(i.head.paid, "it")?.is_zero() && may(p, "sales.credit")? { forms.push(html"<form method=\"post\" action=\"/invoices/$n/credit\">${ticket(p)}<input type=\"hidden\" name=\"date\" value=\"$day\"><button class=\"plain\">Credit the whole invoice today</button></form>") }
     let note = if i.head.credited { html"<span class=\"state credited\">credited</span> " } else { html.Html.empty() }
     ("Invoice $n", html"""
     <p>$note${i.head.customer_name}, ${i.head.date}, due ${i.head.due}. From <a href="/orders/${i.head.order}">order ${i.head.order}</a>.</p>
@@ -251,10 +363,10 @@ fn contacts(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
         rows.push(html"<tr><td>${c.name}</td><td>${c.tax_id.clone() ?? ""}</td><td>${c.email.clone() ?? ""}</td><td>${c.phone.clone() ?? ""}</td><td>$kind</td></tr>")
     }
     let table = if rows.is_empty() { html"<p class=\"empty\">No contacts yet.</p>" } else { html"<div class=\"wide\"><table><thead><tr><th>Name</th><th>Tax number</th><th>Email</th><th>Phone</th><th>Kind</th></tr></thead><tbody>$rows</tbody></table></div>" }
-    ("Contacts", html"""
-    $table
+    let add = if !may(p, "contacts.edit")? { html.Html.empty() } else { html"""
     <form class="card" method="post" action="/contacts">${ticket(p)}<h2>Add a contact</h2><div class="fields"><label>Name<input name="name" required></label><label>Tax number<input name="tax_id"></label><label>Email<input type="email" name="email"></label><label>Phone<input name="phone"></label><label class="check"><input type="checkbox" name="customer" value="1" checked> Customer</label><label class="check"><input type="checkbox" name="supplier" value="1"> Supplier</label></div><button>Add contact</button></form>
-    """)
+    """ }
+    ("Contacts", html"$table$add")
 }
 
 fn stock(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
@@ -267,11 +379,11 @@ fn stock(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
     let places: Vec<Choice> = []
     for w in ok(try erp.stock.warehouses(p.s))? { places.push(option(w.code, w.name, "")) }
     let table = if rows.is_empty() { html"<p class=\"empty\">No products yet.</p>" } else { html"<div class=\"wide\"><table><thead><tr><th>Code</th><th>Product</th><th class=\"n\">In stock</th><th>Where</th><th class=\"n\">Value</th></tr></thead><tbody>$rows</tbody></table></div>" }
-    let receive = if products.is_empty() { html.Html.empty() } else { html"<form class=\"card\" method=\"post\" action=\"/stock/receive\">${ticket(p)}<h2>Receive goods</h2><div class=\"fields\"><label>Product<select name=\"product\">$products</select></label><label>Into<select name=\"warehouse\">$places</select></label><label>Quantity<input class=\"n\" name=\"quantity\" inputmode=\"decimal\" required></label><label>Cost of all of it<input class=\"n\" name=\"cost\" inputmode=\"decimal\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"${today()?}\" required></label></div><button>Receive</button></form>" }
-    ("Stock", html"""
-    $table<div class="actions">$receive
-    <form class="card" method="post" action="/stock/product">${ticket(p)}<h2>Add a product</h2><div class="fields"><label>Code<input name="code" required></label><label>Name<input name="name" required></label><label>Unit<input name="unit" value="piece" required></label><label>Decimals<input class="n" type="number" name="places" min="0" max="6" value="0" required></label></div><button>Add product</button></form></div>
-    """)
+    let receive = if products.is_empty() || !may(p, "stock.move")? { html.Html.empty() } else { html"<form class=\"card\" method=\"post\" action=\"/stock/receive\">${ticket(p)}<h2>Receive goods</h2><div class=\"fields\"><label>Product<select name=\"product\">$products</select></label><label>Into<select name=\"warehouse\">$places</select></label><label>Quantity<input class=\"n\" name=\"quantity\" inputmode=\"decimal\" required></label><label>Cost of all of it<input class=\"n\" name=\"cost\" inputmode=\"decimal\" required></label><label>Date<input type=\"date\" name=\"date\" value=\"${today()?}\" required></label></div><button>Receive</button></form>" }
+    let add = if !may(p, "stock.settings")? { html.Html.empty() } else { html"""
+    <form class="card" method="post" action="/stock/product">${ticket(p)}<h2>Add a product</h2><div class="fields"><label>Code<input name="code" required></label><label>Name<input name="name" required></label><label>Unit<input name="unit" value="piece" required></label><label>Decimals<input class="n" type="number" name="places" min="0" max="6" value="0" required></label></div><button>Add product</button></form>
+    """ }
+    ("Stock", html"$table<div class=\"actions\">$receive$add</div>")
 }
 
 fn book(p: Page) -> (str, html.Html) needs { sql.Db } fails { Problem } {
@@ -395,7 +507,9 @@ fn today() -> str needs { sql.Db } fails { Problem } { ok(try sql"SELECT to_char
 
 fn left(quantity: str, done: str) -> decimal.Decimal fails { Problem } { ok(try decimal_of(quantity, "it")?.checked_sub(decimal_of(done, "it")?))? }
 
-fn ticket(p: Page) -> html.Html { html"<input type=\"hidden\" name=\"ticket\" value=\"${p.ticket}\">" }
+fn ticket(p: Page) -> html.Html { hidden("ticket", p.ticket) }
+
+fn hidden(name: str, value: str) -> html.Html { html"<input type=\"hidden\" name=\"$name\" value=\"$value\">" }
 
 fn option(value: str, text: str, chosen: str) -> Choice { Choice { value: value.clone(), text: text.clone(), chosen: value == chosen } }
 
@@ -440,6 +554,11 @@ button, .button { background: var(--deep); border-color: var(--deep); color: #ff
 label { display: flex; flex-direction: column; font-size: .9rem; gap: .2rem; }
 .check { flex-direction: row; align-items: center; }
 .card { border-top: 2px solid var(--deep); padding: 1rem 0; margin-top: 1.5rem; }
+.narrow { max-width: 26rem; padding-top: 12vh; }
+.down { flex-direction: column; max-width: 22rem; }
+.secret { font: 600 1.4rem/1.4 ui-monospace, monospace; }
+.roles { display: grid; grid-template-columns: max-content 1fr; gap: .4rem 1.5rem; }
+.roles dd { margin: 0; color: var(--soft); }
 .sums { display: grid; grid-template-columns: auto auto; gap: .2rem 1.5rem; width: max-content; margin: 1rem 0 1rem auto; font-variant-numeric: tabular-nums; }
 .sums dd { margin: 0; text-align: right; }
 .state { font-weight: 600; }

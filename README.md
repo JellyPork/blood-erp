@@ -15,7 +15,8 @@ It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't r
 | `contacts/` | `erp.contacts` | Customers and suppliers |
 | `stock/` | `erp.stock` | Products, warehouses and what is in them |
 | `sales/` | `erp.sales` | Quotes, orders, deliveries, invoices and payments |
-| `web/` | `erp.web` | The pages, for one user on one machine |
+| `web/` | `erp.web` | The pages |
+| `signin/` | `erp.signin` | Passwords and sessions |
 | `suite/` | `erp.suite` | Creates the tables of all of them |
 
 ```blood
@@ -35,9 +36,9 @@ ana.history("ledger_entries")?                                // Beto posted an 
 
 ## Users and permissions
 
-- `erp` doesn't sign people in. Check the password yourself, or with a package such as
-  [blood-oath](https://github.com/baronunread/blood-oath), and then call `erp.enter` with the login. It
-  asks for no proof.
+- `erp.enter` asks for no proof. Check who somebody is first, with `erp.signin` as the pages do, or with a
+  package such as [blood-oath](https://github.com/baronunread/blood-oath), which has sign-up by email,
+  passkeys and a second factor.
 - A role is a list of permissions. A user gets a role in one company or in all of them.
 - Every action looks the permission up again, so turning a user off works at once.
 - `erp.admin` lets a user manage users and roles, and only counts when granted for all companies. The last
@@ -67,18 +68,33 @@ session.act("sales.invoice", |tx: u64| -> u64 {
 createdb shop
 blood build erp.web.main -o erp
 ./erp postgres://localhost/shop setup "North Shop" ana Ana MXN 16    # currency, and sales tax in percent
-./erp postgres://localhost/shop ana "North Shop" 8080
+./erp postgres://localhost/shop serve 8080
 ```
 
-Then open http://127.0.0.1:8080. From another computer, use a tunnel with the same port:
-`ssh -L 8080:127.0.0.1:8080 the-machine`.
+`setup` prints a temporary password for `ana`. Open http://127.0.0.1:8080, sign in and choose your own.
+Then add other people in Users: each one gets a temporary password, a role and a company. If the only
+administrator forgets theirs, run `./erp postgres://localhost/shop password ana` on the server.
 
-There are no passwords. Whoever can reach the port acts as the user you started it with, and that includes
-other people with an account on the same machine. It listens on 127.0.0.1 only, refuses requests that come
-under another name, and takes each form once, so a double click doesn't pay twice.
+The program speaks plain HTTP and only listens on its own machine. For other people, put a proxy with HTTPS
+in front, one that keeps the `Host` header, and say where they open it:
+
+```sh
+./erp postgres://localhost/shop serve 8080 https://erp.example.com
+```
+
+For one person on another computer, a tunnel is enough: `ssh -L 8080:127.0.0.1:8080 the-machine`.
+
+- Passwords have at least 12 characters and are kept as Argon2id hashes. The cryptography of Blood has had no
+  audit, and neither has this.
+- After 5 wrong passwords, that login has to wait, from 30 seconds up to 15 minutes. So a stranger who
+  reaches the page can keep somebody waiting. There is no limit for each computer: the proxy can set one.
+- A session ends after 12 hours without use or 7 days, and when the password changes or an administrator
+  turns the user off.
+- There is no second factor, and no reset by email.
+- One request goes at a time, and checking a password takes a moment for everybody.
 
 The pages cover quotes to payments, new contacts and products, receipts of goods and the trial balance.
-Roles, stock counts, transfers and changes to quotes need the packages.
+New roles, stock counts, transfers and changes to quotes need the packages.
 
 ## Sales
 

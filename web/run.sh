@@ -14,11 +14,15 @@ blood build erp.web.main -o "$bin/web"
 drop
 "$psql" -q "$server/postgres?sslmode=disable" -c "CREATE DATABASE erp_web_trial"
 url="$server/erp_web_trial?sslmode=disable"
-"$bin/web" "$url" setup "Shop & Co" ana Ana MXN 16
-"$bin/web" "$url" ana "Shop & Co" "$port" &
+first=$("$bin/web" "$url" setup "Shop & Co" ana Ana MXN 16 | sed 's/.*: //')
+"$bin/web" "$url" serve "$port" &
 pid=$!
 site=http://127.0.0.1:$port
-curl -s --retry 20 --retry-connrefused --retry-delay 1 -o "$bin/first" "$site/"
+jar=$bin/ana
+# Every request goes as the user of $jar.
+curl() { command curl -s -b "$jar" -c "$jar" "$@"; }
+touch "$jar"
+curl --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null "$site/sign-in"
 
 passed=0
 failed=0
@@ -27,15 +31,30 @@ is() {
     if [ "$2" = "$3" ]; then passed=$((passed + 1)); else failed=$((failed + 1)); printf 'FAILED %s\n  got:  %s\n  want: %s\n' "$1" "$2" "$3"; fi
 }
 # has WHAT PATH TEXT
-has() { is "$1" "$(curl -s "$site$2" | grep -cF -- "$3" | sed 's/^[1-9].*/yes/')" yes; }
-ticket() { curl -s "$site$1" | grep -o 'name="ticket" value="[^"]*' | head -1 | sed 's/.*="//'; }
+has() { is "$1" "$(curl "$site$2" | grep -cF -- "$3" | sed 's/^[1-9].*/yes/')" yes; }
+ticket() { curl "$site$1" | grep -o 'name="ticket" value="[^"]*' | head -1 | sed 's/.*="//'; }
 # send PAGE ACTION FIELD=VALUE...: prints the status and where it goes
 send() {
     page=$1; action=$2; shift 2
     t=$(ticket "$page")
     for f; do set -- "$@" --data-urlencode "$f"; shift; done
-    curl -s -o "$bin/out" -w '%{http_code} %{redirect_url}' --data-urlencode "ticket=$t" "$@" "$site$action" | sed "s|$site||"
+    curl -o "$bin/out" -w '%{http_code} %{redirect_url}' --data-urlencode "ticket=$t" "$@" "$site$action" | sed "s|$site||"
 }
+
+code() { curl -o "$bin/out" -w '%{http_code}' "$@"; }
+
+is "nobody yet" "$(curl -o /dev/null -w '%{http_code} %{redirect_url}' "$site/orders/1")" "303 $site/sign-in"
+is "a form from nobody" "$(curl -o /dev/null -w '%{http_code} %{redirect_url}' -d x=1 "$site/contacts")" "303 $site/sign-in"
+is "wrong password" "$(send /sign-in /sign-in login=ana password=x)" "422 "
+is "and why" "$(grep -c 'the user or the password is wrong' "$bin/out")" 1
+is "sign in" "$(send /sign-in /sign-in login=ana "password=$first")" "303 /"
+is "the cookie" "$(grep -c '^#HttpOnly_127.0.0.1' "$jar")" 1
+is "has to change it" "$(curl -o /dev/null -w '%{redirect_url}' "$site/stock")" "$site/account"
+is "and can't work" "$(send /account /contacts name=X customer=1)" "303 /account"
+is "two different ones" "$(send /account /account/password "old=$first" "new=correct horse battery" again=x)" "422 "
+old=$(cat "$jar")
+is "change it" "$(send /account /account/password "old=$first" "new=correct horse battery" "again=correct horse battery")" "303 /"
+is "another token" "$([ "$old" = "$(cat "$jar")" ] || echo yes)" yes
 
 is "add a product" "$(send /stock /stock/product code=NAIL "name=Nail <b>" unit=piece places=0)" "303 /stock"
 is "receive" "$(send /stock /stock/receive product=NAIL warehouse=MAIN quantity=10 cost=50 date=2026-01-01)" "303 /stock"
@@ -56,22 +75,80 @@ has "left in stock" /stock "6 piece"
 is "invoice" "$(send /orders/1 /orders/1/invoice q1=4 q2=1 date=2026-01-06 due=2026-01-07)" "303 /invoices/1"
 has "late" /invoices "days late"
 t=$(ticket /invoices/1)
-is "pay" "$(curl -s -o /dev/null -w '%{http_code}' -d "ticket=$t&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 303
-is "pay with a double click" "$(curl -s -o /dev/null -w '%{http_code}' -d "ticket=$t&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
+is "pay" "$(curl -o /dev/null -w '%{http_code}' -d "ticket=$t&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 303
+is "pay with a double click" "$(curl -o /dev/null -w '%{http_code}' -d "ticket=$t&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
 has "paid once" /invoices/1 "107.76"
-is "without a ticket" "$(curl -s -o /dev/null -w '%{http_code}' -d "amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
-is "with a false ticket" "$(curl -s -o /dev/null -w '%{http_code}' -d "ticket=31.$(printf '0%.0s' $(seq 64))&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
-is "from another name" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$site/")" 421
-is "from a name that looks alike" "$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: localhost.evil.example' "$site/")" 421
+is "from another site" "$(code -H 'Origin: https://evil.example' -d "ticket=$(ticket /invoices/1)&amount=1&account=102&date=2026-01-08" "$site/invoices/1/pay")" 403
+is "without a ticket" "$(curl -o /dev/null -w '%{http_code}' -d "amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
+is "with a false ticket" "$(curl -o /dev/null -w '%{http_code}' -d "ticket=31.$(printf '0%.0s' $(seq 64))&amount=50&account=102&date=2026-01-08" "$site/invoices/1/pay")" 422
+is "from another name" "$(curl -o /dev/null -w '%{http_code}' -H 'Host: evil.example' "$site/")" 421
+is "from a name that looks alike" "$(curl -o /dev/null -w '%{http_code}' -H 'Host: localhost.evil.example' "$site/")" 421
 is "take the payment back" "$(send /invoices/1 /invoices/1/unpay payment=1 date=2026-01-09)" "303 /invoices/1"
 is "credit" "$(send /invoices/1 /invoices/1/credit date=2026-01-09)" "303 /invoices/1"
 is "return" "$(send /orders/1 /orders/1/return move=2 date=2026-01-09)" "303 /orders/1"
 has "back in stock" /stock "10 piece"
 is "a refused quote" "$(send /orders/new /orders/new customer=1 date=2026-01-05 text1=Painting quantity1=x price1=1 tax1=TAX)" "422 "
 is "keeps what was written" "$(grep -c 'value="Painting"' "$bin/out")" 1
-is "no such order" "$(curl -s -o /dev/null -w '%{http_code}' "$site/orders/99")" 404
-is "no such page" "$(curl -s -o /dev/null -w '%{http_code}' "$site/nothing")" 404
+is "no such order" "$(curl -o /dev/null -w '%{http_code}' "$site/orders/99")" 404
+is "no such page" "$(curl -o /dev/null -w '%{http_code}' "$site/nothing")" 404
 has "book" /book "Cost of sales"
-is "style" "$(curl -s -o /dev/null -w '%{http_code} %{content_type}' "$site/style.css")" "200 text/css; charset=utf-8"
+is "style" "$(curl -o /dev/null -w '%{http_code} %{content_type}' "$site/style.css")" "200 text/css; charset=utf-8"
+
+# A seller who starts with a temporary password.
+is "add a user" "$(send /users /users/add login=beto name=Beto role=Seller "company=Shop & Co")" "200 "
+beto=$(grep -o 'class="secret">[^<]*' "$bin/out" | sed 's/.*>//')
+is "add the same user" "$(send /users /users/add login=beto name=Beto role=Seller "company=Shop & Co")" "422 "
+is "add one with a false role" "$(send /users /users/add login=caro name=Caro role=Boss "company=Shop & Co")" "422 "
+is "which adds nobody" "$(curl "$site/users" | grep -c '<td>caro</td>')" 0
+hers=$(ticket /contacts)
+jar=$bin/beto; touch "$jar"
+is "the seller signs in" "$(send /sign-in /sign-in login=beto "password=$beto")" "303 /"
+is "changes the password" "$(send /account /account/password "old=$beto" "new=another long password" "again=another long password")" "303 /"
+is "sees the orders" "$(code "$site/")" 200
+is "but no book" "$(code "$site/book")" 404
+is "nor its link" "$(curl "$site/" | grep -c 'href="/book"')" 0
+is "nor users" "$(code "$site/users")" 404
+is "nor a button to invoice" "$(curl "$site/orders/1" | grep -c '/orders/1/invoice')" 0
+is "and can't invoice" "$(send /account /orders/1/invoice q2=1 date=2026-01-10 due=2026-01-10)" "422 "
+is "for this reason" "$(grep -o 'you need the permission [^<]*' "$bin/out" | sed "s/&#[0-9a-zA-Z]*;\|&apos;/'/g")" "you need the permission 'sales.invoice'"
+is "nor add users" "$(send /account /users/add login=x name=X role=Administrator company=)" "422 "
+is "nor become administrator" "$(send /account /users/grant login=beto role=Administrator company=)" "422 "
+is "nor use a form of somebody else" "$(code -d "ticket=$hers&name=Y&customer=1" "$site/contacts")" 422
+is "adds a contact" "$(send /contacts /contacts name=Nuevo customer=1)" "303 /contacts"
+
+jar=$bin/ana
+is "turn the seller off" "$(send /users /users/off login=beto)" "303 /users"
+is "not herself" "$(send /users /users/off login=ana)" "422 "
+jar=$bin/beto
+is "who is out at once" "$(curl -o /dev/null -w '%{redirect_url}' "$site/")" "$site/sign-in"
+jar=$bin/ana
+cp "$jar" "$bin/stolen"
+is "sign out" "$(send /account /sign-out)" "303 /sign-in"
+jar=$bin/stolen
+is "the old cookie is dead" "$(curl -o /dev/null -w '%{redirect_url}' "$site/")" "$site/sign-in"
+again=$("$bin/web" "$url" password ana | sed 's/.*: //')
+is "a new password from the server" "$(send /sign-in /sign-in login=ana "password=$again")" "303 /"
+
+jar=$bin/stolen
+# A storekeeper receives goods, without any permission of accounting.
+is "ana changes it too" "$(send /account /account/password "old=$again" "new=correct horse battery" "again=correct horse battery")" "303 /"
+is "add a storekeeper" "$(send /users /users/add login=dora name=Dora role=Storekeeper "company=Shop & Co")" "200 "
+dora=$(grep -o 'class="secret">[^<]*' "$bin/out" | sed 's/.*>//')
+jar=$bin/dora; touch "$jar"
+send /sign-in /sign-in login=dora "password=$dora" >/dev/null
+send /account /account/password "old=$dora" "new=a long password too" "again=a long password too" >/dev/null
+is "the storekeeper receives" "$(send /stock /stock/receive product=NAIL warehouse=MAIN quantity=1 cost=5 date=2026-01-10)" "303 /stock"
+has "one more" /stock "11 piece"
+again="correct horse battery"
+
+# Behind a proxy with HTTPS.
+kill "$pid"; wait "$pid" 2>/dev/null || true
+"$bin/web" "$url" serve "$port" https://erp.example.com &
+pid=$!
+command curl -s --retry 20 --retry-connrefused --retry-delay 1 -o /dev/null "$site/"
+is "its own name only" "$(code "$site/sign-in") $(code -H 'Host: erp.example.com' "$site/sign-in")" "421 200"
+t=$(grep -o 'name="ticket" value="[^"]*' "$bin/out" | sed 's/.*="//')
+cookie=$(command curl -s -D - -o /dev/null -H 'Host: erp.example.com' -H 'Origin: https://erp.example.com' -d "ticket=$t&login=ana" --data-urlencode "password=$again" "$site/sign-in" | grep -i '^set-cookie')
+is "a cookie for HTTPS" "$(echo "$cookie" | grep -c '__Host-erp=[0-9a-f]\{64\}; Path=/;.*SameSite=Lax; Secure; HttpOnly')" 1
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]

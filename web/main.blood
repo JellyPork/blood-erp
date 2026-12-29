@@ -1,26 +1,27 @@
-/// The ERP in a browser. `web URL setup COMPANY LOGIN NAME CURRENCY TAX` prepares an empty database, and
-/// `web URL LOGIN COMPANY PORT` serves it.
+/// The ERP in a browser.
 ///
-/// There are no passwords. Whoever can open the port acts as LOGIN, so it only listens on this machine.
+/// - `web URL setup COMPANY LOGIN NAME CURRENCY TAX` prepares an empty database.
+/// - `web URL password LOGIN` gives somebody a temporary password.
+/// - `web URL serve PORT [ORIGIN]` serves it. ORIGIN is where people open it, such as
+///   `https://erp.example.com`, if a proxy with HTTPS stands in front.
+///
+/// It only listens on this machine, and it speaks plain HTTP, so other machines need that proxy.
 namespace erp.web
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
             let args = std.os.args()
-            if args.len() == 7 && args[1] == "setup" {
-                provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(ok(try pg.Config.from_url(args[0]))?)) } { prepare(args)? }
-                return 0
+            let what = if args.len() > 1 { args[1].clone() } else { "" }
+            if !(what == "setup" && args.len() == 7 || what == "password" && args.len() == 3 || what == "serve" && (args.len() == 3 || args.len() == 4)) {
+                fail Problem { text: "usage: web URL setup COMPANY LOGIN NAME CURRENCY TAX | web URL password LOGIN | web URL serve PORT [ORIGIN]" }
             }
-            if args.len() != 4 { fail Problem { text: "usage: web URL setup COMPANY LOGIN NAME CURRENCY TAX | web URL LOGIN COMPANY PORT" } }
-            let port = std.num.parse_u16(args[3]) catch { _ => fail Problem { text: "'${args[3]}' is not a port" } }
             provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(ok(try pg.Config.from_url(args[0]))?)) } {
-                ok(try erp.suite.migrate())?
-                let s = ok(try erp.enter(args[1], args[2]))?
-                let secret = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "no random numbers" } }
-                provide { Pages(s, args[2].clone(), args[1].clone(), move secret) } {
-                    std.sys.Stdio.eprintln("http://127.0.0.1:$port")
-                    http.serve(port) catch { _ => fail Problem { text: "can't serve on port $port" } }
+                if what == "setup" { prepare(args)? } else { ok(try erp.suite.migrate())? }
+                if what == "serve" { serve(args)? } else {
+                    let login = if what == "setup" { args[3].clone() } else { args[2].clone() }
+                    let made = ok(try erp.signin.reset_unchecked(login))?
+                    std.sys.Stdio.write_out("temporary password of $login: $made\n") catch { _ => fail Problem { text: "can't print the password" } }
                 }
             }
             0
@@ -37,7 +38,18 @@ pub fn main() -> u8 {
     }
 }
 
-/// The first company, with the accounts that sales and stock need, a tax and a warehouse.
+fn serve(args: Vec<str>) needs { sql.Db, std.sys.Random, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let port = std.num.parse_u16(args[2]) catch { _ => fail Problem { text: "'${args[2]}' is not a port" } }
+    let origin = if args.len() == 4 { args[3].clone() } else { "http://127.0.0.1:$port" }
+    if args.len() == 4 && (!origin.starts_with("https://") || origin.ends_with("/")) { fail Problem { text: "the origin must look like https://erp.example.com" } }
+    let secret = std.sys.Random.bytes(32) catch { _ => fail Problem { text: "no random numbers" } }
+    provide { Pages(origin, move secret) } {
+        std.sys.Stdio.eprintln(origin)
+        http.serve(port) catch { _ => fail Problem { text: "can't serve on port $port" } }
+    }
+}
+
+/// The first company, with the accounts that sales and stock need, a tax, a warehouse and some roles.
 fn prepare(args: Vec<str>) needs { sql.Db } fails { Problem } {
     let rate = decimal_of(args[6], "the tax")?
     ok(try erp.suite.migrate())?
@@ -55,6 +67,12 @@ fn prepare(args: Vec<str>) needs { sql.Db } fails { Problem } {
     ok(try erp.sales.configure(books, s, "105", "401"))?
     ok(try erp.sales.set_tax(books, s, "TAX", "Tax $rate%", rate, "208"))?
     ok(try erp.sales.set_tax(books, s, "NONE", "No tax", decimal.Decimal.ZERO, "208"))?
+    ok(try s.set_role("Seller", ["sales.read", "sales.order", "contacts.read", "contacts.edit", "stock.read"]))?
+    ok(try s.set_role("Storekeeper", ["sales.read", "stock.read", "stock.move", "stock.adjust"]))?
+    ok(try s.set_role("Accountant", [
+        "sales.read", "sales.invoice", "sales.credit", "sales.collect", "contacts.read", "contacts.edit", "stock.read",
+        "accounting.read", "accounting.post", "accounting.reverse", "accounting.close", "accounting.settings",
+    ]))?
 }
 
 /// Why a page can't do what was asked, for the person who reads it.

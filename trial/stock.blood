@@ -131,7 +131,9 @@ fn stock(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fails
     ana.set_role("Storekeeper", ["stock.read", "stock.move"])?
     ana.grant("dora", "Storekeeper", .Some("West"))?
     let dora = erp.enter("dora", "West")?
-    same(mut r, "storekeeper receives", told(try erp.stock.receive(mut books, dora, on(5, 1), "BOLT", "B", dec("5"), dec("75"))), "ok")?
+    let her_books = erp.accounting.open(dora)?
+    same(mut r, "storekeeper reads the book", says(match try her_books.read(dora) { .Ok(_) => Result<(), erp.accounting.Error>.Ok(()), .Err(e) => .Err(e) }), "you need the permission 'accounting.read'")?
+    same(mut r, "storekeeper receives", told(try erp.stock.receive(mut her_books, dora, on(5, 1), "BOLT", "B", dec("5"), dec("75"))), "ok")?
     same(mut r, "storekeeper counts", told(try erp.stock.count(mut books, dora, on(5, 1), "BOLT", "B", dec("1"))), "you need the permission 'stock.adjust'")?
     same(mut r, "storekeeper posts", says(try books.post(dora, on(5, 1), "x", [ledger.debit("115", dec("1")), ledger.credit("201", dec("1"))])), "you need the permission 'accounting.post'")?
     same(mut r, "who moved it", "${ana_history(ana)?}", "dora")?
