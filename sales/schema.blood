@@ -1,0 +1,139 @@
+namespace erp.sales
+
+/// It goes after the tables of `erp.contacts` and `erp.stock`.
+pub const SCHEMA: str = r#"
+CREATE TABLE erp_sales_settings (
+    company BIGINT PRIMARY KEY REFERENCES erp_companies,
+    receivable_account TEXT NOT NULL,
+    income_account TEXT NOT NULL,
+    places BIGINT NOT NULL
+);
+
+CREATE TABLE erp_taxes (
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    code TEXT NOT NULL CHECK (code <> ''),
+    name TEXT NOT NULL,
+    rate NUMERIC NOT NULL CHECK (rate BETWEEN 0 AND 100),
+    account TEXT NOT NULL,
+    PRIMARY KEY (company, code)
+);
+
+CREATE TABLE erp_orders (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL REFERENCES erp_companies,
+    number BIGINT NOT NULL,
+    customer BIGINT NOT NULL,
+    date DATE NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('quote', 'confirmed', 'cancelled')),
+    UNIQUE (company, number),
+    UNIQUE (company, id),
+    FOREIGN KEY (company, customer) REFERENCES erp_contacts (company, id)
+);
+
+-- A line without a product is a service, which nobody delivers from a warehouse.
+CREATE TABLE erp_order_lines (
+    company BIGINT NOT NULL,
+    order_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    product BIGINT,
+    text TEXT NOT NULL,
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
+    price NUMERIC NOT NULL CHECK (price >= 0),
+    discount NUMERIC NOT NULL CHECK (discount BETWEEN 0 AND 100),
+    tax TEXT NOT NULL,
+    delivered NUMERIC NOT NULL DEFAULT 0 CHECK (delivered BETWEEN 0 AND quantity),
+    invoiced NUMERIC NOT NULL DEFAULT 0 CHECK (invoiced BETWEEN 0 AND quantity),
+    PRIMARY KEY (order_id, position),
+    FOREIGN KEY (company, order_id) REFERENCES erp_orders (company, id),
+    FOREIGN KEY (company, product) REFERENCES erp_products (company, id),
+    FOREIGN KEY (company, tax) REFERENCES erp_taxes (company, code)
+);
+
+CREATE TABLE erp_deliveries (
+    move BIGINT PRIMARY KEY REFERENCES erp_stock_moves,
+    order_id BIGINT NOT NULL,
+    position BIGINT NOT NULL,
+    FOREIGN KEY (order_id, position) REFERENCES erp_order_lines (order_id, position)
+);
+
+CREATE TABLE erp_invoices (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL,
+    number BIGINT NOT NULL,
+    order_id BIGINT NOT NULL,
+    date DATE NOT NULL,
+    due DATE NOT NULL CHECK (due >= date),
+    net NUMERIC NOT NULL CHECK (net >= 0),
+    tax NUMERIC NOT NULL CHECK (tax >= 0),
+    total NUMERIC NOT NULL CHECK (total > 0 AND total = net + tax),
+    entry BIGINT NOT NULL,
+    UNIQUE (company, number),
+    UNIQUE (company, id),
+    FOREIGN KEY (company, order_id) REFERENCES erp_orders (company, id)
+);
+
+-- What was on paper that day, whatever happens to the tax or the product later.
+CREATE TABLE erp_invoice_lines (
+    invoice BIGINT NOT NULL REFERENCES erp_invoices,
+    position BIGINT NOT NULL,
+    text TEXT NOT NULL,
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
+    price NUMERIC NOT NULL,
+    discount NUMERIC NOT NULL,
+    net NUMERIC NOT NULL,
+    tax TEXT NOT NULL,
+    PRIMARY KEY (invoice, position)
+);
+
+CREATE TABLE erp_invoice_taxes (
+    invoice BIGINT NOT NULL REFERENCES erp_invoices,
+    tax TEXT NOT NULL,
+    rate NUMERIC NOT NULL,
+    net NUMERIC NOT NULL,
+    amount NUMERIC NOT NULL,
+    PRIMARY KEY (invoice, tax)
+);
+
+CREATE TABLE erp_credit_notes (
+    invoice BIGINT PRIMARY KEY,
+    company BIGINT NOT NULL,
+    number BIGINT NOT NULL,
+    date DATE NOT NULL,
+    entry BIGINT NOT NULL,
+    UNIQUE (company, number),
+    FOREIGN KEY (company, invoice) REFERENCES erp_invoices (company, id)
+);
+
+CREATE TABLE erp_payments (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    company BIGINT NOT NULL,
+    invoice BIGINT NOT NULL,
+    date DATE NOT NULL,
+    -- Negative in the row that takes a payment back.
+    amount NUMERIC NOT NULL CHECK (amount <> 0),
+    account TEXT NOT NULL,
+    reference TEXT,
+    reverses BIGINT UNIQUE REFERENCES erp_payments,
+    entry BIGINT NOT NULL,
+    UNIQUE (company, account, reference),
+    CHECK ((amount < 0) = (reverses IS NOT NULL)),
+    FOREIGN KEY (company, invoice) REFERENCES erp_invoices (company, id)
+);
+
+CREATE INDEX erp_invoices_order ON erp_invoices (order_id);
+CREATE INDEX erp_payments_invoice ON erp_payments (invoice);
+
+SELECT erp_freeze('erp_deliveries');
+SELECT erp_freeze('erp_invoices');
+SELECT erp_freeze('erp_invoice_lines');
+SELECT erp_freeze('erp_invoice_taxes');
+SELECT erp_freeze('erp_credit_notes');
+SELECT erp_freeze('erp_payments');
+SELECT erp_track('erp_sales_settings');
+SELECT erp_track('erp_taxes');
+SELECT erp_track('erp_orders');
+SELECT erp_track('erp_order_lines');
+SELECT erp_track('erp_invoices');
+SELECT erp_track('erp_credit_notes');
+SELECT erp_track('erp_payments');
+"#

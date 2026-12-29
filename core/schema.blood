@@ -2,7 +2,7 @@ namespace erp
 
 /// The tables of this package. Give them a version in the list of migrations of your program. After
 /// them, a module can write `SELECT erp_track('its_table')` in its own, to have its changes in the
-/// history.
+/// history, and `SELECT erp_freeze('its_table')` to let nobody change or delete its rows.
 pub const SCHEMA: str = r#"
 CREATE TABLE erp_companies (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
@@ -69,15 +69,19 @@ BEGIN
 END
 $body$;
 
-CREATE FUNCTION erp_keep_history() RETURNS trigger LANGUAGE plpgsql AS $body$
+CREATE FUNCTION erp_refuse_change() RETURNS trigger LANGUAGE plpgsql AS $body$
 BEGIN
-    RAISE EXCEPTION 'the history never changes' USING ERRCODE = 'check_violation';
+    RAISE EXCEPTION 'the rows of % never change', TG_TABLE_NAME USING ERRCODE = 'check_violation';
 END
 $body$;
 
-CREATE TRIGGER erp_history_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON erp_history
-    FOR EACH STATEMENT EXECUTE FUNCTION erp_keep_history();
+CREATE FUNCTION erp_freeze(frozen REGCLASS) RETURNS void LANGUAGE plpgsql AS $body$
+BEGIN
+    EXECUTE format('CREATE TRIGGER erp_frozen BEFORE UPDATE OR DELETE OR TRUNCATE ON %s FOR EACH STATEMENT EXECUTE FUNCTION erp_refuse_change()', frozen);
+END
+$body$;
 
+SELECT erp_freeze('erp_history');
 SELECT erp_track('erp_companies');
 SELECT erp_track('erp_users');
 SELECT erp_track('erp_roles');

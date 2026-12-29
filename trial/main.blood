@@ -139,7 +139,7 @@ fn history(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio } fai
     same(mut r, "from outside", "[${last[0].user}] ${last[0].action}", "[] update")?
 }
 
-pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error, erp.stock.Error, sql.Error, pg.Error, std.Malformed, std.Overflow, std.sys.IoError } {
+pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error, erp.stock.Error, erp.sales.Error, sql.Error, pg.Error, std.Malformed, std.Overflow, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         provide { sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(args[0])?)) } {
@@ -165,13 +165,15 @@ pub fn main() -> u8 fails { erp.Error, erp.accounting.Error, erp.contacts.Error,
                 return 0
             }
             let r = Results { failed: 0, passed: 0 }
-            same(mut r, "migrations", "${erp.suite.migrate()?} ${erp.suite.migrate()?}", "5 0")?
+            same(mut r, "migrations", "${erp.suite.migrate()?} ${erp.suite.migrate()?}", "6 0")?
             let ana = users(mut r)?
             books(mut r, ana)?
             history(mut r, ana)?
             contacts(mut r, ana)?
             stock(mut r, ana)?
             random_stock(mut r, ana)?
+            sales(mut r, ana)?
+            random_sales(mut r, ana)?
             busy(ana)?
             std.sys.Stdio.write_out("${r.passed} passed, ${r.failed} failed\n")?
             if r.failed == 0 { 0 } else { 1 }

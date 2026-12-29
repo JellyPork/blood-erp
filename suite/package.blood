@@ -8,6 +8,7 @@ Package {
         Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }
         Dep { name: "erp.contacts", source: .Path { path: "../contacts" }, caps: [.Clock] }
         Dep { name: "erp.stock", source: .Path { path: "../stock" }, caps: [.Clock] }
+        Dep { name: "erp.sales", source: .Path { path: "../sales" }, caps: [.Clock] }
         Dep { name: "ledger.db", source: .Path { path: "../db" }, caps: [.Clock] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

@@ -69,15 +69,7 @@ CREATE TABLE erp_stock_moves (
 
 CREATE INDEX erp_stock_moves_product ON erp_stock_moves (product, id);
 
-CREATE FUNCTION erp_keep_moves() RETURNS trigger LANGUAGE plpgsql AS $body$
-BEGIN
-    RAISE EXCEPTION 'stock moves never change: reverse them instead' USING ERRCODE = 'check_violation';
-END
-$body$;
-
-CREATE TRIGGER erp_stock_moves_fixed BEFORE UPDATE OR DELETE OR TRUNCATE ON erp_stock_moves
-    FOR EACH STATEMENT EXECUTE FUNCTION erp_keep_moves();
-
+SELECT erp_freeze('erp_stock_moves');
 SELECT erp_track('erp_stock_settings');
 SELECT erp_track('erp_products');
 SELECT erp_track('erp_warehouses');

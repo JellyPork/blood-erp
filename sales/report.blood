@@ -1,0 +1,194 @@
+namespace erp.sales
+
+@derive(sql.Row)
+pub struct OrderLine {
+    /// Counts from 1.
+    pub position: i64,
+    pub product: Option<str>,
+    pub text: str,
+    pub quantity: str,
+    pub price: str,
+    pub discount: str,
+    pub tax: str,
+    pub delivered: str,
+    pub invoiced: str,
+}
+
+pub struct Order {
+    pub number: i64,
+    pub customer: i64,
+    pub customer_name: str,
+    pub date: str,
+    /// `quote`, `confirmed` or `cancelled`.
+    pub state: str,
+    pub lines: Vec<OrderLine>,
+    /// What the whole order adds up to in one invoice, with the taxes of today.
+    pub net: decimal.Decimal,
+    pub tax: decimal.Decimal,
+    pub total: decimal.Decimal,
+}
+
+/// It needs [[READ]].
+pub fn order(s: erp.Session, number: i64) -> Order needs { sql.Db } fails { Error } {
+    allow(s)?
+    let o = find_order(s, number)?
+    let places = saved(try sql"SELECT places FROM erp_sales_settings WHERE company = ${s.company()}".scalar<u8>())?
+    let rows = lines_of(o.id)?
+    let sum = add_up(s, rows, places)?
+    let lines: Vec<OrderLine> = []
+    for l in rows {
+        lines.push(OrderLine {
+            position: l.position, product: l.product.clone(), text: l.text.clone(), quantity: l.quantity.clone(), price: l.price.clone(),
+            discount: l.discount.clone(), tax: l.tax.clone(), delivered: l.delivered.clone(), invoiced: l.invoiced.clone(),
+        })
+    }
+    Order { number, customer: o.customer, customer_name: o.customer_name.clone(), date: o.date.clone(), state: o.state.clone(), lines, net: sum.net, tax: sum.tax, total: sum.total }
+}
+
+@derive(sql.Row)
+pub struct OrderHead {
+    pub number: i64,
+    pub customer_name: str,
+    pub date: str,
+    pub state: str,
+    /// Whether something is left to deliver or to invoice.
+    pub to_deliver: bool,
+    pub to_invoice: bool,
+}
+
+/// The last orders and quotes, newest first. It needs [[READ]].
+pub fn orders(s: erp.Session, limit: u32 = 100) -> Vec<OrderHead> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT o.number, c.name AS customer_name, to_char(o.date, 'YYYY-MM-DD') AS date, o.state, o.state = 'confirmed' AND EXISTS (SELECT 1 FROM erp_order_lines l WHERE l.order_id = o.id AND l.product IS NOT NULL AND l.delivered < l.quantity) AS to_deliver, o.state = 'confirmed' AND EXISTS (SELECT 1 FROM erp_order_lines l WHERE l.order_id = o.id AND l.invoiced < l.quantity) AS to_invoice FROM erp_orders o JOIN erp_contacts c ON c.id = o.customer WHERE o.company = ${s.company()} ORDER BY o.number DESC LIMIT $limit".query_as<OrderHead>())?
+}
+
+@derive(sql.Row)
+pub struct Delivery {
+    /// The stock move, for [[take_back]].
+    pub id: i64,
+    pub line: i64,
+    pub date: str,
+    pub quantity: str,
+    pub returned: bool,
+}
+
+/// What was delivered of an order. It needs [[READ]].
+pub fn deliveries(s: erp.Session, order: i64) -> Vec<Delivery> needs { sql.Db } fails { Error } {
+    allow(s)?
+    let o = find_order(s, order)?
+    saved(try sql"SELECT m.id, d.position AS line, to_char(m.date, 'YYYY-MM-DD') AS date, m.quantity, EXISTS (SELECT 1 FROM erp_stock_moves r WHERE r.reverses = m.id) AS returned FROM erp_deliveries d JOIN erp_stock_moves m ON m.id = d.move WHERE d.order_id = ${o.id} ORDER BY m.id".query_as<Delivery>())?
+}
+
+@derive(sql.Row)
+pub struct Invoice {
+    pub number: i64,
+    pub order: i64,
+    pub customer_name: str,
+    pub date: str,
+    pub due: str,
+    pub net: str,
+    pub tax: str,
+    pub total: str,
+    pub paid: str,
+    /// 0 for an invoice with a credit note.
+    pub owed: str,
+    pub credited: bool,
+}
+
+/// The last invoices, newest first, or only those of one `order`. It needs [[READ]].
+pub fn invoices(s: erp.Session, order: Option<i64> = .None, limit: u32 = 100) -> Vec<Invoice> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT i.number, o.number AS order, c.name AS customer_name, to_char(i.date, 'YYYY-MM-DD') AS date, to_char(i.due, 'YYYY-MM-DD') AS due, i.net, i.tax, i.total, p.paid, CASE WHEN n.invoice IS NULL THEN i.total - p.paid ELSE 0 END AS owed, n.invoice IS NOT NULL AS credited FROM erp_invoices i JOIN erp_orders o ON o.id = i.order_id JOIN erp_contacts c ON c.id = o.customer LEFT JOIN erp_credit_notes n ON n.invoice = i.id CROSS JOIN LATERAL (SELECT coalesce(sum(amount), 0) AS paid FROM erp_payments WHERE invoice = i.id) p WHERE i.company = ${s.company()} AND (CAST($order AS BIGINT) IS NULL OR o.number = $order) ORDER BY i.number DESC LIMIT $limit".query_as<Invoice>())?
+}
+
+@derive(sql.Row)
+pub struct InvoiceLine {
+    pub position: i64,
+    pub text: str,
+    pub quantity: str,
+    pub price: str,
+    pub discount: str,
+    pub net: str,
+    pub tax: str,
+}
+
+@derive(sql.Row)
+pub struct InvoiceTax {
+    pub tax: str,
+    pub rate: str,
+    pub net: str,
+    pub amount: str,
+}
+
+@derive(sql.Row)
+pub struct Payment {
+    pub id: i64,
+    pub date: str,
+    /// Negative if it takes another one back.
+    pub amount: str,
+    pub account: str,
+    pub reference: Option<str>,
+    /// Whether it takes another one back, or was taken back.
+    pub undone: bool,
+}
+
+pub struct FullInvoice {
+    pub head: Invoice,
+    pub lines: Vec<InvoiceLine>,
+    pub taxes: Vec<InvoiceTax>,
+    pub payments: Vec<Payment>,
+}
+
+/// It needs [[READ]].
+pub fn invoice_of(s: erp.Session, number: i64) -> FullInvoice needs { sql.Db } fails { Error } {
+    allow(s)?
+    let i = find_invoice(s, number)?
+    let order = saved(try sql"SELECT number FROM erp_orders WHERE id = ${i.order_id}".scalar<i64>())?
+    let head: Option<Invoice> = .None
+    for h in invoices(s, .Some(order), 1_000_000)? { if h.number == number { head = .Some(h.clone()) } }
+    let .Some(head) = head else { fail Error.NoInvoice { number } }
+    FullInvoice {
+        head,
+        lines: saved(try sql"SELECT position, text, quantity, price, discount, net, tax FROM erp_invoice_lines WHERE invoice = ${i.id} ORDER BY position".query_as<InvoiceLine>())?,
+        taxes: saved(try sql"SELECT tax, rate, net, amount FROM erp_invoice_taxes WHERE invoice = ${i.id} ORDER BY tax".query_as<InvoiceTax>())?,
+        payments: saved(try sql"SELECT p.id, to_char(p.date, 'YYYY-MM-DD') AS date, p.amount, p.account, p.reference, (p.reverses IS NOT NULL OR EXISTS (SELECT 1 FROM erp_payments r WHERE r.reverses = p.id)) AS undone FROM erp_payments p WHERE p.invoice = ${i.id} ORDER BY p.id".query_as<Payment>())?,
+    }
+}
+
+@derive(sql.Row)
+pub struct Owed {
+    pub number: i64,
+    pub customer_name: str,
+    pub due: str,
+    pub owed: str,
+    /// Days past the due date. It is 0 or less while there is time.
+    pub late: i64,
+}
+
+/// What customers owed at the end of `date`, the oldest due date first. The total equals the balance of
+/// the receivable account on that day, as long as nothing else posts to it. It needs [[READ]].
+pub fn owed(s: erp.Session, date: std.time.Date) -> Vec<Owed> needs { sql.Db } fails { Error } {
+    allow(s)?
+    let day = "$date"
+    saved(try sql"SELECT * FROM (SELECT i.number, c.name AS customer_name, to_char(i.due, 'YYYY-MM-DD') AS due, i.total - (SELECT coalesce(sum(p.amount), 0) FROM erp_payments p WHERE p.invoice = i.id AND p.date <= CAST($day AS DATE)) AS owed, CAST($day AS DATE) - i.due AS late FROM erp_invoices i JOIN erp_orders o ON o.id = i.order_id JOIN erp_contacts c ON c.id = o.customer LEFT JOIN erp_credit_notes n ON n.invoice = i.id AND n.date <= CAST($day AS DATE) WHERE i.company = ${s.company()} AND i.date <= CAST($day AS DATE) AND n.invoice IS NULL) x WHERE owed <> 0 ORDER BY late DESC, number".query_as<Owed>())?
+}
+
+@derive(sql.Row)
+struct InvoiceRow {
+    id: i64,
+    order_id: i64,
+    entry: u64,
+    paid: str,
+    owed: str,
+    credited: bool,
+}
+
+fn find_invoice(s: erp.Session, number: i64) -> InvoiceRow needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT i.id, i.order_id, i.entry, p.paid, i.total - p.paid AS owed, EXISTS (SELECT 1 FROM erp_credit_notes n WHERE n.invoice = i.id) AS credited FROM erp_invoices i CROSS JOIN LATERAL (SELECT coalesce(sum(amount), 0) AS paid FROM erp_payments WHERE invoice = i.id) p WHERE i.company = ${s.company()} AND i.number = $number".query_opt<InvoiceRow>())?
+    let .Some(i) = row else { fail Error.NoInvoice { number } }
+    i
+}
+
+fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
+    if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
+}

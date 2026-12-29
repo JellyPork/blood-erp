@@ -1,0 +1,515 @@
+/// Selling: a quote becomes an order, which is delivered, invoiced and paid, all at once or in parts.
+/// Deliveries take goods out of [[erp.stock]], and invoices and payments post to [[erp.accounting]], each
+/// in one transaction. An invoice here is a document of the company. It has no value for any tax office.
+namespace erp.sales
+
+pub enum Error {
+    Core { cause: erp.Error },
+    Books { cause: erp.accounting.Error },
+    Stock { cause: erp.stock.Error },
+    /// [[configure]] hasn't run for this company.
+    NotConfigured,
+    NoAccount { code: str },
+    NoTax { code: str },
+    NoCustomer { id: i64 },
+    NoOrder { number: i64 },
+    NoInvoice { number: i64 },
+    NoPayment { id: i64 },
+    /// `line` counts from 1.
+    BadLine { line: u64, reason: str },
+    /// What was asked doesn't go with the state of the document.
+    Refused { reason: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Core { cause } => s.push("$cause")
+            .Books { cause } => s.push("$cause")
+            .Stock { cause } => s.push("$cause")
+            .NotConfigured => s.push("choose the accounts for sales first")
+            .NoAccount { code } => s.push("there is no account '$code'")
+            .NoTax { code } => s.push("there is no tax '$code'")
+            .NoCustomer { id } => s.push("there is no active customer $id")
+            .NoOrder { number } => s.push("there is no order $number")
+            .NoInvoice { number } => s.push("there is no invoice $number")
+            .NoPayment { id } => s.push("there is no payment $id")
+            .BadLine { line, reason } => s.push("line $line: $reason")
+            .Refused { reason } => s.push(reason)
+        }
+    }
+}
+
+pub const READ: str = "sales.read"
+/// To write, confirm and cancel orders. Delivering needs `stock.move`, and taking goods back
+/// `stock.adjust`.
+pub const ORDER: str = "sales.order"
+pub const INVOICE: str = "sales.invoice"
+/// To take an invoice back with a credit note.
+pub const CREDIT: str = "sales.credit"
+/// To record payments and take them back.
+pub const COLLECT: str = "sales.collect"
+/// To choose accounts and taxes.
+pub const SETTINGS: str = "sales.settings"
+
+/// Chooses the accounts for what customers owe and for what is sold. Leave the first one to this module,
+/// so that it matches [[owed]]. It needs [[SETTINGS]].
+pub fn configure(books: erp.accounting.Accounting, s: erp.Session, receivable: str, income: str) needs { sql.Db } fails { Error } {
+    for code in [receivable.clone(), income.clone()] {
+        if !books.has(code) { fail Error.NoAccount { code: code.clone() } }
+    }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"INSERT INTO erp_sales_settings (company, receivable_account, income_account, places) VALUES (${s.company()}, $receivable, $income, ${books.places()}) ON CONFLICT (company) DO UPDATE SET receivable_account = excluded.receivable_account, income_account = excluded.income_account".exec())?
+        }
+    })?
+}
+
+/// Creates a tax or changes it, which leaves the invoices that already have it as they were. `rate` is a
+/// percentage, such as 16. It needs [[SETTINGS]].
+pub fn set_tax(books: erp.accounting.Accounting, s: erp.Session, code: str, name: str, rate: decimal.Decimal, account: str) needs { sql.Db } fails { Error } {
+    if !books.has(account) { fail Error.NoAccount { code: account.clone() } }
+    if code.is_empty() { fail Error.NoTax { code: code.clone() } }
+    if rate.is_negative() || rate.gt(decimal.Decimal.ONE_HUNDRED) { fail Error.Refused { reason: "a rate goes from 0 to 100" } }
+    act(s, SETTINGS, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = saved(try sql"INSERT INTO erp_taxes (company, code, name, rate, account) VALUES (${s.company()}, $code, $name, ${"$rate"}, $account) ON CONFLICT (company, code) DO UPDATE SET name = excluded.name, rate = excluded.rate, account = excluded.account".exec())?
+        }
+    })?
+}
+
+pub struct Line {
+    /// The code of a product. Without one, the line is a service.
+    pub product: Option<str> = .None,
+    pub text: str,
+    pub quantity: decimal.Decimal,
+    /// For one unit, before tax and discount, with up to 6 decimals.
+    pub price: decimal.Decimal,
+    /// A percentage, with up to 2 decimals.
+    pub discount: decimal.Decimal = decimal.Decimal.ZERO,
+    pub tax: str,
+}
+
+/// Writes a quote and returns its number, which it keeps as an order. It needs [[ORDER]].
+pub fn quote(s: erp.Session, customer: i64, date: std.time.Date, lines: Vec<Line>) -> i64 needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            check_customer(s, customer)?
+            let number = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM erp_orders WHERE company = ${s.company()}".scalar<i64>())?
+            let id = saved(try sql"INSERT INTO erp_orders (company, number, customer, date, state) VALUES (${s.company()}, $number, $customer, ${"$date"}, 'quote') RETURNING id".scalar<i64>())?
+            write_lines(s, id, lines)?
+            number
+        }
+    })?
+}
+
+/// Replaces the customer, the date and the lines of a quote. It needs [[ORDER]].
+pub fn rewrite(s: erp.Session, order: i64, customer: i64, date: std.time.Date, lines: Vec<Line>) needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let o = find_order(s, order)?
+            if o.state != "quote" { fail Error.Refused { reason: "order $order is ${o.state}, so it can't change" } }
+            check_customer(s, customer)?
+            let _ = saved(try sql"UPDATE erp_orders SET customer = $customer, date = ${"$date"} WHERE id = ${o.id}".exec())?
+            let _ = saved(try sql"DELETE FROM erp_order_lines WHERE order_id = ${o.id}".exec())?
+            write_lines(s, o.id, lines)?
+        }
+    })?
+}
+
+/// Turns a quote into an order, which can be delivered and invoiced. It needs [[ORDER]].
+pub fn confirm(s: erp.Session, order: i64) needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let o = find_order(s, order)?
+            if o.state != "quote" { fail Error.Refused { reason: "order $order is already ${o.state}" } }
+            let _ = saved(try sql"UPDATE erp_orders SET state = 'confirmed' WHERE id = ${o.id}".exec())?
+        }
+    })?
+}
+
+/// Cancels a quote, or an order with nothing delivered or invoiced. It needs [[ORDER]].
+pub fn cancel(s: erp.Session, order: i64) needs { sql.Db } fails { Error } {
+    act(s, ORDER, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let o = find_order(s, order)?
+            if o.state == "cancelled" { fail Error.Refused { reason: "order $order is already cancelled" } }
+            if saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_order_lines WHERE order_id = ${o.id} AND (delivered > 0 OR invoiced > 0))".scalar<bool>())? {
+                fail Error.Refused { reason: "order $order has deliveries or invoices: take them back first" }
+            }
+            let _ = saved(try sql"UPDATE erp_orders SET state = 'cancelled' WHERE id = ${o.id}".exec())?
+        }
+    })?
+}
+
+/// How much of a line to deliver or invoice. `line` counts from 1.
+@derive(Copy)
+pub struct Part {
+    pub line: u64,
+    pub quantity: decimal.Decimal,
+}
+
+/// Takes the goods of an order out of a warehouse. Without `parts`, everything that is left. Services
+/// aren't delivered. It returns the ids of the stock moves. It needs `stock.move`.
+pub fn deliver(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, date: std.time.Date, warehouse: str, parts: Vec<Part> = []) -> Vec<i64>
+    needs { sql.Db } fails { Error }
+{
+    act(s, erp.stock.MOVE, |tx: u64| -> Vec<i64> {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let o = confirmed(s, order)?
+            let moves: Vec<i64> = []
+            for l in chosen(lines_of(o.id)?, parts, true)? {
+                let .Some(product) = l.product else { fail Error.BadLine { line: l.position.to_u64(), reason: "a service isn't delivered" } }
+                let move_id = stocked(try erp.stock.issue(mut books, s, date, product, warehouse, number(l.now)?))?
+                let _ = saved(try sql"UPDATE erp_order_lines SET delivered = delivered + CAST(${l.now} AS NUMERIC) WHERE order_id = ${o.id} AND position = ${l.position}".exec())?
+                let _ = saved(try sql"INSERT INTO erp_deliveries (move, order_id, position) VALUES ($move_id, ${o.id}, ${l.position})".exec())?
+                moves.push(move_id)
+            }
+            if moves.is_empty() { fail Error.Refused { reason: "order $order has nothing left to deliver" } }
+            moves
+        }
+    })?
+}
+
+/// Puts back what one stock move of [[deliver]] took out, at the cost it left with. It doesn't touch the
+/// invoice. It needs `stock.adjust`.
+pub fn take_back(mut books: erp.accounting.Accounting, s: erp.Session, delivery: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
+    act(s, erp.stock.ADJUST, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let _ = stocked(try erp.stock.reverse(mut books, s, delivery, date))?
+            let n = saved(try sql"UPDATE erp_order_lines l SET delivered = l.delivered - m.quantity FROM erp_deliveries d JOIN erp_stock_moves m ON m.id = d.move WHERE d.move = $delivery AND l.order_id = d.order_id AND l.position = d.position".exec())?
+            if n == 0 { fail Error.Refused { reason: "stock move $delivery is not a delivery of an order" } }
+        }
+    })?
+}
+
+/// Invoices an order and returns the number of the invoice. Without `parts`, everything that is left. Each
+/// line is rounded to the book's currency, and each tax once, on the sum of its lines. It needs
+/// [[INVOICE]].
+pub fn invoice(mut books: erp.accounting.Accounting, s: erp.Session, order: i64, date: std.time.Date, due: std.time.Date, parts: Vec<Part> = []) -> i64
+    needs { sql.Db } fails { Error }
+{
+    if due < date { fail Error.Refused { reason: "an invoice can't be due before its date" } }
+    act(s, INVOICE, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let set = hold(s)?
+            let o = confirmed(s, order)?
+            let lines = chosen(lines_of(o.id)?, parts, false)?
+            if lines.is_empty() { fail Error.Refused { reason: "order $order has nothing left to invoice" } }
+            let sum = add_up(s, lines, set.places)?
+            if sum.total.is_zero() { fail Error.Refused { reason: "there is nothing to charge" } }
+
+            let number = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM erp_invoices WHERE company = ${s.company()}".scalar<i64>())?
+            let post: Vec<ledger.Line> = [ledger.debit(set.receivable, sum.total)]
+            if !sum.net.is_zero() { post.push(ledger.credit(set.income, sum.net)) }
+            for t in sum.taxes { if !t.amount.is_zero() { post.push(ledger.credit(t.account, t.amount)) } }
+            let entry = posted(try books.post(s, date, "Invoice $number: ${o.customer_name}", post, .None, INVOICE))?
+            let id = saved(try sql"INSERT INTO erp_invoices (company, number, order_id, date, due, net, tax, total, entry) VALUES (${s.company()}, $number, ${o.id}, ${"$date"}, ${"$due"}, ${"${sum.net}"}, ${"${sum.tax}"}, ${"${sum.total}"}, $entry) RETURNING id".scalar<i64>())?
+            for i in 0..lines.len() {
+                let l = lines[i].clone()
+                let _ = saved(try sql"INSERT INTO erp_invoice_lines (invoice, position, text, quantity, price, discount, net, tax) VALUES ($id, ${l.position}, ${l.text}, ${l.now}, ${l.price}, ${l.discount}, ${"${sum.lines[i]}"}, ${l.tax})".exec())?
+                let _ = saved(try sql"UPDATE erp_order_lines SET invoiced = invoiced + CAST(${l.now} AS NUMERIC) WHERE order_id = ${o.id} AND position = ${l.position}".exec())?
+            }
+            for t in sum.taxes {
+                let _ = saved(try sql"INSERT INTO erp_invoice_taxes (invoice, tax, rate, net, amount) VALUES ($id, ${t.code}, ${t.rate}, ${"${t.net}"}, ${"${t.amount}"})".exec())?
+            }
+            number
+        }
+    })?
+}
+
+/// Takes a whole invoice back with a credit note, so that its order can be invoiced again. The payments
+/// have to be taken back first. It returns the number of the note. It needs [[CREDIT]].
+pub fn credit(mut books: erp.accounting.Accounting, s: erp.Session, invoice: i64, date: std.time.Date) -> i64 needs { sql.Db } fails { Error } {
+    act(s, CREDIT, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let i = find_invoice(s, invoice)?
+            if i.credited { fail Error.Refused { reason: "invoice $invoice already has a credit note" } }
+            if !number(i.paid)?.is_zero() { fail Error.Refused { reason: "invoice $invoice has payments: take them back first" } }
+            let entry = posted(try books.reverse(s, i.entry, date, "Credit note for invoice $invoice", CREDIT))?
+            let note = saved(try sql"SELECT coalesce(max(number), 0) + 1 FROM erp_credit_notes WHERE company = ${s.company()}".scalar<i64>())?
+            let _ = saved(try sql"INSERT INTO erp_credit_notes (invoice, company, number, date, entry) VALUES (${i.id}, ${s.company()}, $note, ${"$date"}, $entry)".exec())?
+            let _ = saved(try sql"UPDATE erp_order_lines l SET invoiced = l.invoiced - x.quantity FROM erp_invoice_lines x WHERE x.invoice = ${i.id} AND l.order_id = ${i.order_id} AND l.position = x.position".exec())?
+            note
+        }
+    })?
+}
+
+/// Records money that came into `account`, such as cash or a bank, for one invoice. It can be a part, but
+/// not more than what is owed. A `reference`, such as the number of a transfer, counts once for each
+/// account. It returns the id of the payment. It needs [[COLLECT]].
+pub fn pay(
+    mut books: erp.accounting.Accounting, s: erp.Session, invoice: i64, date: std.time.Date, amount: decimal.Decimal, account: str, reference: Option<str> = .None,
+) -> i64 needs { sql.Db } fails { Error } {
+    act(s, COLLECT, |tx: u64| -> i64 {
+        provide { sql.InTx(tx) } {
+            let set = hold(s)?
+            let i = find_invoice(s, invoice)?
+            if i.credited { fail Error.Refused { reason: "invoice $invoice has a credit note" } }
+            if account == set.receivable { fail Error.Refused { reason: "choose the account where the money is" } }
+            if !amount.is_positive() { fail Error.Refused { reason: "a payment must be more than 0" } }
+            let left = number(i.owed)?
+            if amount.gt(left) { fail Error.Refused { reason: "invoice $invoice owes only $left" } }
+            let before = saved(try sql"SELECT date > ${"$date"} FROM erp_invoices WHERE id = ${i.id}".scalar<bool>())?
+            if before { fail Error.Refused { reason: "a payment can't come before its invoice" } }
+            let entry = posted(try books.post(s, date, "Payment of invoice $invoice", [ledger.debit(account, amount), ledger.credit(set.receivable, amount)], .None, COLLECT))?
+            let made = try sql"INSERT INTO erp_payments (company, invoice, date, amount, account, reference, entry) VALUES (${s.company()}, ${i.id}, ${"$date"}, ${"$amount"}, $account, $reference, $entry) RETURNING id".scalar<i64>()
+            if made is .Err(cause) && cause is .UniqueViolation { fail Error.Refused { reason: "a payment already has the reference '${reference.clone() ?? ""}'" } }
+            saved(move made)?
+        }
+    })?
+}
+
+/// Takes a payment back, as when a cheque bounces. It needs [[COLLECT]].
+pub fn unpay(mut books: erp.accounting.Accounting, s: erp.Session, payment: i64, date: std.time.Date) needs { sql.Db } fails { Error } {
+    act(s, COLLECT, |tx: u64| -> () {
+        provide { sql.InTx(tx) } {
+            let _ = hold(s)?
+            let row = saved(try sql"SELECT p.entry, (p.reverses IS NOT NULL OR EXISTS (SELECT 1 FROM erp_payments r WHERE r.reverses = p.id)) AS undone FROM erp_payments p WHERE p.company = ${s.company()} AND p.id = $payment".query_opt<PaymentRow>())?
+            let .Some(p) = row else { fail Error.NoPayment { id: payment } }
+            if p.undone { fail Error.Refused { reason: "payment $payment was already taken back" } }
+            let entry = posted(try books.reverse(s, p.entry, date, "Payment $payment taken back", COLLECT))?
+            let _ = saved(try sql"INSERT INTO erp_payments (company, invoice, date, amount, account, reverses, entry) SELECT company, invoice, ${"$date"}, -amount, account, id, $entry FROM erp_payments WHERE id = $payment".exec())?
+        }
+    })?
+}
+
+@derive(Copy, sql.Row)
+struct PaymentRow {
+    entry: u64,
+    undone: bool,
+}
+
+@derive(sql.Row)
+struct Settings {
+    receivable: str,
+    income: str,
+    places: u8,
+}
+
+/// The settings of the company. It also holds their row until the transaction ends, so that its sales go
+/// one after another. It comes before the rows that `erp.stock` and the book hold.
+fn hold(s: erp.Session) -> Settings needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT receivable_account AS receivable, income_account AS income, places FROM erp_sales_settings WHERE company = ${s.company()} FOR UPDATE".query_opt<Settings>())?
+    let .Some(x) = row else { fail Error.NotConfigured }
+    x
+}
+
+@derive(sql.Row)
+struct OrderRow {
+    id: i64,
+    state: str,
+    customer: i64,
+    customer_name: str,
+    date: str,
+}
+
+fn find_order(s: erp.Session, order: i64) -> OrderRow needs { sql.Db } fails { Error } {
+    let row = saved(try sql"SELECT o.id, o.state, o.customer, c.name AS customer_name, to_char(o.date, 'YYYY-MM-DD') AS date FROM erp_orders o JOIN erp_contacts c ON c.id = o.customer WHERE o.company = ${s.company()} AND o.number = $order".query_opt<OrderRow>())?
+    let .Some(o) = row else { fail Error.NoOrder { number: order } }
+    o
+}
+
+fn confirmed(s: erp.Session, order: i64) -> OrderRow needs { sql.Db } fails { Error } {
+    let o = find_order(s, order)?
+    if o.state != "confirmed" { fail Error.Refused { reason: "order $order is ${o.state}, not confirmed" } }
+    o
+}
+
+fn check_customer(s: erp.Session, id: i64) needs { sql.Db } fails { Error } {
+    if !saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_contacts WHERE company = ${s.company()} AND id = $id AND customer AND active)".scalar<bool>())? {
+        fail Error.NoCustomer { id }
+    }
+}
+
+@derive(Copy, sql.Row)
+struct ProductRow {
+    id: i64,
+    places: u8,
+    active: bool,
+}
+
+fn write_lines(s: erp.Session, order: i64, lines: Vec<Line>) needs { sql.Db } fails { Error } {
+    if lines.is_empty() { fail Error.Refused { reason: "an order needs at least one line" } }
+    let limit = decimal.Decimal.from_i64(1_000_000_000_000)
+    for i in 0..lines.len() {
+        let l = lines.get_view(i) ?? continue
+        let line = i + 1
+        let product: Option<i64> = .None
+        let places: u8 = 6
+        if l.product is .Some(code) {
+            let row = saved(try sql"SELECT id, places, active FROM erp_products WHERE company = ${s.company()} AND code = $code".query_opt<ProductRow>())?
+            let .Some(p) = row else { fail Error.BadLine { line, reason: "there is no product '$code'" } }
+            if !p.active { fail Error.BadLine { line, reason: "the product '$code' is turned off" } }
+            product = .Some(p.id)
+            places = p.places
+        }
+        if !l.quantity.is_positive() || l.quantity.ge(limit) || !fits(l.quantity, places) { fail Error.BadLine { line, reason: "the quantity must be more than 0, with up to $places decimals" } }
+        if l.price.is_negative() || l.price.ge(limit) || !fits(l.price, 6) { fail Error.BadLine { line, reason: "the price can't be negative or have more than 6 decimals" } }
+        if l.discount.is_negative() || l.discount.gt(decimal.Decimal.ONE_HUNDRED) || !fits(l.discount, 2) { fail Error.BadLine { line, reason: "a discount goes from 0 to 100, with up to 2 decimals" } }
+        if !saved(try sql"SELECT EXISTS (SELECT 1 FROM erp_taxes WHERE company = ${s.company()} AND code = ${l.tax})".scalar<bool>())? { fail Error.NoTax { code: l.tax.clone() } }
+        let _ = saved(try sql"INSERT INTO erp_order_lines (company, order_id, position, product, text, quantity, price, discount, tax) VALUES (${s.company()}, $order, $line, $product, ${l.text}, ${"${l.quantity}"}, ${"${l.price}"}, ${"${l.discount}"}, ${l.tax})".exec())?
+    }
+}
+
+fn fits(x: decimal.Decimal, places: u8) -> bool {
+    let exact: Option<decimal.Decimal> = try x.rescale_exact(places)
+    exact is .Some(_)
+}
+
+@derive(sql.Row)
+struct LineRow {
+    position: i64,
+    product: Option<str>,
+    text: str,
+    quantity: str,
+    price: str,
+    discount: str,
+    tax: str,
+    delivered: str,
+    invoiced: str,
+    /// How much this delivery or invoice takes.
+    now: str,
+}
+
+fn lines_of(order: i64) -> Vec<LineRow> needs { sql.Db } fails { Error } {
+    saved(try sql"SELECT l.position, p.code AS product, l.text, l.quantity, l.price, l.discount, l.tax, l.delivered, l.invoiced, l.quantity AS now FROM erp_order_lines l LEFT JOIN erp_products p ON p.id = l.product WHERE l.order_id = $order ORDER BY l.position".query_as<LineRow>())?
+}
+
+/// The lines to deliver or invoice, with how much in `now`: the `parts`, or all that is left.
+fn chosen(lines: Vec<LineRow>, parts: Vec<Part>, delivery: bool) -> Vec<LineRow> fails { Error } {
+    let out: Vec<LineRow> = []
+    for p in parts {
+        if p.line == 0 || p.line > lines.len() { fail Error.BadLine { line: p.line, reason: "the order has no such line" } }
+        for q in out { if q.position.to_u64() == p.line { fail Error.BadLine { line: p.line, reason: "it is there twice" } } }
+        let l = lines[p.line - 1].clone()
+        let left = left_of(l, delivery)?
+        if !p.quantity.is_positive() { fail Error.BadLine { line: p.line, reason: "the quantity must be more than 0" } }
+        if p.quantity.gt(left) { fail Error.BadLine { line: p.line, reason: "only $left left" } }
+        if !fits(p.quantity, 6) { fail Error.BadLine { line: p.line, reason: "a quantity can have up to 6 decimals" } }
+        l.now = "${p.quantity}"
+        out.push(l)
+    }
+    if !parts.is_empty() { return out }
+    for x in lines {
+        if delivery && x.product is .None { continue }
+        let l = x.clone()
+        let left = left_of(l, delivery)?
+        if left.is_zero() { continue }
+        l.now = "$left"
+        out.push(l)
+    }
+    out
+}
+
+fn left_of(l: LineRow, delivery: bool) -> decimal.Decimal fails { Error } {
+    let done = number(if delivery { l.delivered } else { l.invoiced })?
+    number(l.quantity)?.checked_sub(done) catch { _ => fail broken() }
+}
+
+struct TaxSum {
+    code: str,
+    rate: str,
+    account: str,
+    net: decimal.Decimal,
+    amount: decimal.Decimal,
+}
+
+struct Sum {
+    /// The net amount of each line.
+    lines: Vec<decimal.Decimal>,
+    taxes: Vec<TaxSum>,
+    net: decimal.Decimal,
+    tax: decimal.Decimal,
+    total: decimal.Decimal,
+}
+
+@derive(sql.Row)
+struct TaxRow {
+    rate: str,
+    account: str,
+}
+
+/// The amounts of `lines` for the quantities in `now`, with the taxes of today. The database multiplies,
+/// because it doesn't round in between.
+fn add_up(s: erp.Session, lines: Vec<LineRow>, places: u8) -> Sum needs { sql.Db } fails { Error } {
+    let out = Sum { lines: [], taxes: [], net: decimal.Decimal.ZERO, tax: decimal.Decimal.ZERO, total: decimal.Decimal.ZERO }
+    for l in lines {
+        let net = number(saved(try sql"SELECT round(CAST(${l.now} AS NUMERIC) * CAST(${l.price} AS NUMERIC) * (100 - CAST(${l.discount} AS NUMERIC)) / 100, CAST($places AS INT))".scalar<str>())?)?
+        out.lines.push(net)
+        out.net = plus(out.net, net)?
+        let known = false
+        for i in 0..out.taxes.len() {
+            if out.taxes[i].code == l.tax {
+                out.taxes[i].net = plus(out.taxes[i].net, net)?
+                known = true
+            }
+        }
+        if !known {
+            let t = saved(try sql"SELECT rate, account FROM erp_taxes WHERE company = ${s.company()} AND code = ${l.tax}".query_one<TaxRow>())?
+            out.taxes.push(TaxSum { code: l.tax.clone(), rate: t.rate.clone(), account: t.account.clone(), net, amount: decimal.Decimal.ZERO })
+        }
+    }
+    for i in 0..out.taxes.len() {
+        let amount = number(saved(try sql"SELECT round(CAST(${"${out.taxes[i].net}"} AS NUMERIC) * CAST(${out.taxes[i].rate} AS NUMERIC) / 100, CAST($places AS INT))".scalar<str>())?)?
+        out.taxes[i].amount = amount
+        out.tax = plus(out.tax, amount)?
+    }
+    out.total = plus(out.net, out.tax)?
+    out
+}
+
+fn plus(a: decimal.Decimal, b: decimal.Decimal) -> decimal.Decimal fails { Error } {
+    a.checked_add(b) catch { _ => fail Error.Refused { reason: "the amounts are too large" } }
+}
+
+fn number(s: str) -> decimal.Decimal fails { Error } { decimal.Decimal.parse(s) catch { _ => fail broken() } }
+
+fn broken() -> Error { Error.Core { cause: .Database { cause: .Decode } } }
+
+/// [[erp.Session.act]] with the errors of this module.
+@inline
+fn act<T>(s: erp.Session, permission: str, body: |u64| -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx = admitted(try erp.begin_as(s, permission, false))?
+    let committed = false
+    defer { if !committed { erp.undo(tx.id()) } }
+    let out = body(tx.id())?
+    admitted(try erp.commit_as(tx))?
+    committed = true
+    out
+}
+
+fn admitted<T>(move r: Result<T, erp.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: move cause }
+    }
+}
+
+fn posted<T>(move r: Result<T, erp.accounting.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Books { cause: move cause }
+    }
+}
+
+fn stocked<T>(move r: Result<T, erp.stock.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Stock { cause: move cause }
+    }
+}
+
+fn saved<T>(move r: Result<T, sql.Error>) -> T fails { Error } {
+    match move r {
+        .Ok(x) => x
+        .Err(cause) => fail Error.Core { cause: .Database { cause } }
+    }
+}
