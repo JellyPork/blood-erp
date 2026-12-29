@@ -1,11 +1,15 @@
 # blood-erp
 
-The start of an open source ERP in [Blood](https://github.com/anomalyco/blood), on PostgreSQL. So far it has
-users, permissions, a history of changes, accounting, contacts, stock, sales and purchases, with a simple web interface. Anybody can add a module from a repository
-of their own: see [MODULES.md](MODULES.md). There are no screens yet: these are packages to
-call from a program.
+The start of an open source ERP in [Blood](https://github.com/anomalyco/blood), on PostgreSQL. It has users,
+permissions, a history of changes, accounting, contacts, stock, sales and purchases, with a simple web
+interface in English. You can use the pages, or call the packages from your own program. Anybody can add a
+module from a repository of their own: see [MODULES.md](MODULES.md).
 
 It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't run a company on it.
+
+![An order to a supplier, with the form to record its bill and the list of what was received](docs/order.png)
+
+It needs Blood 0.0.26 and PostgreSQL. I have only tried PostgreSQL 18, on Linux.
 
 | Folder | Package | What it does |
 |---|---|---|
@@ -68,6 +72,7 @@ session.act("sales.invoice", |tx: u64| -> u64 {
 ## In the browser
 
 ```sh
+git clone https://github.com/JellyPork/blood-erp && cd blood-erp
 createdb shop
 blood build erp.app.main -o erp
 ./erp postgres://localhost/shop setup "North Shop" ana Ana MXN 16    # currency, and sales tax in percent
@@ -122,6 +127,8 @@ Stock counts, transfers and changes to quotes need the packages.
 - An order can be cancelled while it has nothing received, and can't be changed.
 - In the pages, choose its accounts first, under Purchases.
 
+![A supplier's bill that charges 15.00 more than the order](docs/bill.png)
+
 ## Stock
 
 ```blood
@@ -145,8 +152,7 @@ erp.stock.issue(mut book, ana, date, "NAIL", "A", four)?              // 4 of th
 
 ## Tests
 
-`blood test` needs no server. `live/run.sh`, `trial/run.sh`, `web/run.sh` and `outside/run.sh` need a PostgreSQL server, and I have only
-tried version 18:
+`blood test` needs no server. The scripts need a PostgreSQL server:
 
 ```sh
 ./live/run.sh postgres://user:password@localhost:5432
@@ -155,6 +161,9 @@ tried version 18:
 ./outside/run.sh postgres://user:password@localhost:5432    # the last commit, as another project sees it
 ```
 
-They create databases named `ledger_live`, `ledger_bench`, `erp_trial`, `erp_web_trial` and `erp_outside`, and drop them.
+They create databases named `ledger_live`, `ledger_bench`, `erp_trial`, `erp_web_trial` and `erp_outside`, and drop
+them, so don't keep anything under those names.
+
+To report a security problem, see [SECURITY.md](SECURITY.md).
 
 MIT, see [LICENSE](LICENSE).
