@@ -140,6 +140,11 @@ fn sales(mut r: Results, ana: erp.Session) needs { sql.Db, std.sys.Stdio }
     same(mut r, "invoice of another company", heard_sale(try erp.sales.invoice_of(west, i)), "there is no invoice 1")?
     same(mut r, "customer of another company", heard_sale(try erp.sales.quote(west, customer, on(4, 1), [line("", ["1", "1"])])), "there is no active customer $customer")?
     same(mut r, "book of another company", heard_sale(try erp.sales.pay(mut books, west, i, on(4, 1), dec("1"), "102")), "there is no invoice 1")?
+    let last = erp.sales.pay(mut books, s, again, on(4, 1), dec("9.1"), "102")?
+    let west_books = erp.accounting.open(west)?
+    same(mut r, "payment of another company", heard_sale(try erp.sales.unpay(mut west_books, west, last, on(4, 1))), "there is no payment $last")?
+    same(mut r, "half a cent", heard_sale(try erp.sales.pay(mut books, s, again, on(4, 1), dec("0.005"), "102")), "0.005 is not an amount of the book's currency")?
+    same(mut r, "amount with cents", "${erp.sales.invoice_of(s, again)?.payments[0].amount} ${erp.sales.invoice_of(s, again)?.head.owed}", "9.10 20.06")?
     for q in ["UPDATE erp_invoices SET net = net", "DELETE FROM erp_payments", "DELETE FROM erp_credit_notes"] {
         same(mut r, q, try { sql.exec_script(q)?; "done" } catch { e => std.text.show(e) }, "Error.Constraint")?
     }

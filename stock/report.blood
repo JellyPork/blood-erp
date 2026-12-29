@@ -64,3 +64,34 @@ pub fn moves(s: erp.Session, product: str, limit: u32 = 100) -> Vec<Moved> needs
 fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
     if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
 }
+
+@derive(sql.Row)
+pub struct Item {
+    pub code: str,
+    pub name: str,
+    pub unit: str,
+    pub active: bool,
+    /// In all warehouses, now.
+    pub quantity: str,
+    pub value: str,
+    /// What each warehouse has, such as `A 4, B 6`.
+    pub places: str,
+}
+
+/// Every product with what there is of it now, sorted by code. It needs [[READ]].
+pub fn items(s: erp.Session) -> Vec<Item> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT p.code, p.name, p.unit, p.active, round(v.quantity, CAST(p.places AS INT)) AS quantity, v.value, coalesce((SELECT string_agg(w.code || ' ' || round(l.quantity, CAST(p.places AS INT)), ', ' ORDER BY w.code) FROM erp_stock_levels l JOIN erp_warehouses w ON w.id = l.warehouse WHERE l.product = p.id AND l.quantity > 0), '') AS places FROM erp_products p JOIN erp_stock_values v ON v.product = p.id WHERE p.company = ${s.company()} ORDER BY p.code".query_as<Item>())?
+}
+
+@derive(sql.Row)
+pub struct Warehouse {
+    pub code: str,
+    pub name: str,
+}
+
+/// It needs [[READ]].
+pub fn warehouses(s: erp.Session) -> Vec<Warehouse> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT code, name FROM erp_warehouses WHERE company = ${s.company()} ORDER BY code".query_as<Warehouse>())?
+}

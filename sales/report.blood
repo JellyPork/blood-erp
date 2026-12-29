@@ -192,3 +192,16 @@ fn find_invoice(s: erp.Session, number: i64) -> InvoiceRow needs { sql.Db } fail
 fn allow(s: erp.Session) needs { sql.Db } fails { Error } {
     if !admitted(try s.can(READ))? { fail Error.Core { cause: .Denied { permission: READ } } }
 }
+
+@derive(sql.Row)
+pub struct Tax {
+    pub code: str,
+    pub name: str,
+    pub rate: str,
+}
+
+/// It needs [[READ]].
+pub fn taxes(s: erp.Session) -> Vec<Tax> needs { sql.Db } fails { Error } {
+    allow(s)?
+    saved(try sql"SELECT code, name, rate FROM erp_taxes WHERE company = ${s.company()} ORDER BY rate DESC, code".query_as<Tax>())?
+}

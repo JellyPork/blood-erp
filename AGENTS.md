@@ -13,6 +13,8 @@ Blood isn't Rust. Read `blood guide language` and `blood guide traps` before you
 | `accounting/` | `erp.accounting`: a book per company, with permissions |
 | `contacts/` | `erp.contacts`: customers and suppliers |
 | `stock/` | `erp.stock`: products, warehouses, moves at average cost |
+| `sales/` | `erp.sales`: quotes, orders, deliveries, invoices, payments |
+| `web/` | `erp.web`: pages over the packages; `web/run.sh` tests them with curl |
 | `suite/` | `erp.suite`: the one list of migrations |
 | `trial/` | Tests `erp` and its modules against a real server |
 | `live/` | Tests `ledger.db` against a real server |
@@ -21,14 +23,18 @@ Blood isn't Rust. Read `blood guide language` and `blood guide traps` before you
 
 Finish with `blood check && blood lint && blood test && blood test --release --skip-tag property`,
 and `live/run.sh postgres://user:password@host:port` if you touched `db/`,
-and `trial/run.sh` with the same address if you touched `db/`, or any `erp` package.
+and `trial/run.sh` with the same address if you touched `db/`, or any `erp` package. Run
+`web/run.sh` too if you touched `web/` or what it calls.
 
 - Rules live in `ledger`, never in `db/`. A `Store` applies each change to its copy first, then saves it.
 - Set `Store.stale` as soon as the copy changes, and clear it after the commit.
 - Once 0.1.0 is out, never edit a migration. Add a new one.
 - Every public function of a module that reads or changes data goes through `erp.begin_as` or
   `Session.act`, and checks that the session is at the right company.
-- Lock in this order, or two programs can wait for each other: `erp_stock_settings`, then the book.
+- Lock in this order, or two programs can wait for each other: `erp_sales_settings`,
+  `erp_stock_settings`, then the book.
+- `web/` has no rules of its own. It has no sign-in, so it must never listen beyond 127.0.0.1. Look at
+  a changed page in a browser: curl misses what a person can't click.
 - A new table gets `erp_track`, unless its rows never change and another tracked row names them.
 - Amounts are whole cents inside, so nothing is rounded. Decimals only appear at the edges.
 - `add_entry` is the only way in. It makes every check before its first change.

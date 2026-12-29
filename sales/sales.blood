@@ -255,12 +255,13 @@ pub fn pay(
             if i.credited { fail Error.Refused { reason: "invoice $invoice has a credit note" } }
             if account == set.receivable { fail Error.Refused { reason: "choose the account where the money is" } }
             if !amount.is_positive() { fail Error.Refused { reason: "a payment must be more than 0" } }
+            let money = amount.rescale_exact(set.places) catch { _ => fail Error.Refused { reason: "$amount is not an amount of the book's currency" } }
             let left = number(i.owed)?
-            if amount.gt(left) { fail Error.Refused { reason: "invoice $invoice owes only $left" } }
+            if money.gt(left) { fail Error.Refused { reason: "invoice $invoice owes only $left" } }
             let before = saved(try sql"SELECT date > ${"$date"} FROM erp_invoices WHERE id = ${i.id}".scalar<bool>())?
             if before { fail Error.Refused { reason: "a payment can't come before its invoice" } }
-            let entry = posted(try books.post(s, date, "Payment of invoice $invoice", [ledger.debit(account, amount), ledger.credit(set.receivable, amount)], .None, COLLECT))?
-            let made = try sql"INSERT INTO erp_payments (company, invoice, date, amount, account, reference, entry) VALUES (${s.company()}, ${i.id}, ${"$date"}, ${"$amount"}, $account, $reference, $entry) RETURNING id".scalar<i64>()
+            let entry = posted(try books.post(s, date, "Payment of invoice $invoice", [ledger.debit(account, money), ledger.credit(set.receivable, money)], .None, COLLECT))?
+            let made = try sql"INSERT INTO erp_payments (company, invoice, date, amount, account, reference, entry) VALUES (${s.company()}, ${i.id}, ${"$date"}, ${"$money"}, $account, $reference, $entry) RETURNING id".scalar<i64>()
             if made is .Err(cause) && cause is .UniqueViolation { fail Error.Refused { reason: "a payment already has the reference '${reference.clone() ?? ""}'" } }
             saved(move made)?
         }

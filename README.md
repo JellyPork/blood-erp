@@ -1,7 +1,7 @@
 # blood-erp
 
 The start of an open source ERP in [Blood](https://github.com/anomalyco/blood), on PostgreSQL. So far it has
-users, permissions, a history of changes, accounting, contacts and stock. There are no screens yet: these are packages to
+users, permissions, a history of changes, accounting, contacts, stock and sales, with a simple web interface. There are no screens yet: these are packages to
 call from a program.
 
 It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't run a company on it.
@@ -14,6 +14,8 @@ It is experimental, Blood is pre-alpha, and nobody has audited the code. Don't r
 | `accounting/` | `erp.accounting` | A book for each company, with permissions |
 | `contacts/` | `erp.contacts` | Customers and suppliers |
 | `stock/` | `erp.stock` | Products, warehouses and what is in them |
+| `sales/` | `erp.sales` | Quotes, orders, deliveries, invoices and payments |
+| `web/` | `erp.web` | The pages, for one user on one machine |
 | `suite/` | `erp.suite` | Creates the tables of all of them |
 
 ```blood
@@ -59,6 +61,35 @@ session.act("sales.invoice", |tx: u64| -> u64 {
 })?
 ```
 
+## In the browser
+
+```sh
+createdb shop
+blood build erp.web.main -o erp
+./erp postgres://localhost/shop setup "North Shop" ana Ana MXN 16    # currency, and sales tax in percent
+./erp postgres://localhost/shop ana "North Shop" 8080
+```
+
+Then open http://127.0.0.1:8080. From another computer, use a tunnel with the same port:
+`ssh -L 8080:127.0.0.1:8080 the-machine`.
+
+There are no passwords. Whoever can reach the port acts as the user you started it with, and that includes
+other people with an account on the same machine. It listens on 127.0.0.1 only, refuses requests that come
+under another name, and takes each form once, so a double click doesn't pay twice.
+
+The pages cover quotes to payments, new contacts and products, receipts of goods and the trial balance.
+Roles, stock counts, transfers and changes to quotes need the packages.
+
+## Sales
+
+- A quote becomes an order when it is confirmed, and then it doesn't change.
+- An order can be delivered and invoiced in parts, in any order. A line without a product is a service.
+- Each line is rounded to the book's currency, and each tax once for each invoice, on the sum of its lines.
+- Invoices never change. A credit note takes back a whole invoice, and then the order can be invoiced again.
+- A payment belongs to one invoice, and can't be more than it owes. There are no advances.
+- Prices are in the book's currency. There are no price lists.
+- An invoice here has no value for a tax office. There is no electronic invoicing for any country.
+
 ## Stock
 
 ```blood
@@ -82,14 +113,15 @@ erp.stock.issue(mut book, ana, date, "NAIL", "A", four)?              // 4 of th
 
 ## Tests
 
-`blood test` needs no server. `live/run.sh` and `trial/run.sh` need a PostgreSQL server, and I have only
+`blood test` needs no server. `live/run.sh`, `trial/run.sh` and `web/run.sh` need a PostgreSQL server, and I have only
 tried version 18:
 
 ```sh
 ./live/run.sh postgres://user:password@localhost:5432
 ./trial/run.sh postgres://user:password@localhost:5432
+./web/run.sh postgres://user:password@localhost:5432
 ```
 
-They create databases named `ledger_live`, `ledger_bench` and `erp_trial`, and drop them.
+They create databases named `ledger_live`, `ledger_bench`, `erp_trial` and `erp_web_trial`, and drop them.
 
 MIT, see [LICENSE](LICENSE).
