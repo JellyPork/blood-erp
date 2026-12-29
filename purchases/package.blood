@@ -3,13 +3,13 @@
 Package {
     name: "erp.purchases"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "erp", caps: [.Clock] }
         Dep { name: "erp.accounting", caps: [.Clock] }
         Dep { name: "erp.contacts", caps: [.Clock] }
         Dep { name: "erp.stock", caps: [.Clock] }
-        Dep { name: "erp.web", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "erp.web", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "ledger", caps: [] }
         Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "html", source: .Blood, caps: [] }

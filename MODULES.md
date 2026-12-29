@@ -12,10 +12,10 @@ module can do anything that the program can: read its code before you add it.
 Package {
     name: "notes"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "erp", source: .Git { url: "ERP_URL", rev: "ERP_REV", path: "core" }, caps: [.Clock] }
-        Dep { name: "erp.web", source: .Git { url: "ERP_URL", rev: "ERP_REV", path: "web" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "erp.web", source: .Git { url: "ERP_URL", rev: "ERP_REV", path: "web" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "html", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
     ]

@@ -8,7 +8,7 @@ Package {
         Dep { name: "erp.contacts", caps: [.Clock] }
         Dep { name: "erp.stock", caps: [.Clock] }
         Dep { name: "erp.sales", caps: [.Clock] }
-        Dep { name: "erp.purchases", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "erp.purchases", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
         Dep { name: "erp.signin", caps: [.Clock, .Random] }
         Dep { name: "erp.suite", caps: [.Clock, .Random] }
         Dep { name: "ledger", caps: [] }

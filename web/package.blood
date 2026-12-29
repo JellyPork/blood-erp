@@ -2,7 +2,7 @@
 Package {
     name: "erp.web"
     version: "0.1.0"
-    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "erp", caps: [.Clock] }
         Dep { name: "erp.accounting", caps: [.Clock] }
