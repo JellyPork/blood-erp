@@ -3,15 +3,15 @@ Package {
     name: "trial"
     entry: "trial.main"
     deps: [
-        Dep { name: "erp", source: .Path { path: "../core" }, caps: [.Clock] }
-        Dep { name: "erp.accounting", source: .Path { path: "../accounting" }, caps: [.Clock] }
-        Dep { name: "erp.contacts", source: .Path { path: "../contacts" }, caps: [.Clock] }
-        Dep { name: "erp.stock", source: .Path { path: "../stock" }, caps: [.Clock] }
-        Dep { name: "erp.sales", source: .Path { path: "../sales" }, caps: [.Clock] }
-        Dep { name: "erp.purchases", source: .Path { path: "../purchases" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "erp.signin", source: .Path { path: "../signin" }, caps: [.Clock, .Random] }
-        Dep { name: "erp.suite", source: .Path { path: "../suite" }, caps: [.Clock, .Random] }
-        Dep { name: "ledger", source: .Path { path: "../ledger" }, caps: [] }
+        Dep { name: "erp", caps: [.Clock] }
+        Dep { name: "erp.accounting", caps: [.Clock] }
+        Dep { name: "erp.contacts", caps: [.Clock] }
+        Dep { name: "erp.stock", caps: [.Clock] }
+        Dep { name: "erp.sales", caps: [.Clock] }
+        Dep { name: "erp.purchases", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "erp.signin", caps: [.Clock, .Random] }
+        Dep { name: "erp.suite", caps: [.Clock, .Random] }
+        Dep { name: "ledger", caps: [] }
         Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
