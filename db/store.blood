@@ -26,12 +26,18 @@ impl std.Show for Error {
 }
 
 /// A saved book. Many programs can have the same one open: their changes go one after another.
+///
+/// To save other things together with an entry, start a transaction and call these functions inside
+/// `provide { sql.InTx(tx.id()) }`. If that transaction fails, the store notices on its next call.
 pub struct Store {
     priv id: i64,
     priv book: ledger.Book,
-    /// Counts the changes to anything but entries. A different number in the database means that the
+    /// The database has a new random one after each change to anything but entries. If it differs, the
     /// copy has to be loaded again.
-    priv revision: i64,
+    priv revision: str,
+    /// The random mark of the last entry in the copy. If the database has another one for that entry,
+    /// the transaction that posted it here was undone.
+    priv stamp: Option<str>,
     /// True while the copy may differ from the database: a change was made and not committed.
     priv stale: bool,
 }
@@ -47,13 +53,13 @@ pub fn create(name: str, currency: str, places: u8 = 2) -> Store needs { sql.Db 
             id
         }
     })?
-    Store { id, book, revision: 0, stale: false }
+    Store { id, book, revision: "", stamp: .None, stale: true }
 }
 
 /// Loads a saved book.
 pub fn open(name: str) -> Store needs { sql.Db } fails { Error } {
     let .Some(id) = saved(try sql"SELECT id FROM ledger_books WHERE name = $name".scalar_opt<i64>())? else { fail Error.NoBook { name: name.clone() } }
-    let s = Store { id, book: empty_book()?, revision: 0, stale: true }
+    let s = Store { id, book: empty_book()?, revision: "", stamp: .None, stale: true }
     s.refresh()?
     s
 }
@@ -76,7 +82,7 @@ pub fn Store.post(mut s: Store, date: std.time.Date, text: str, lines: Vec<ledge
             catch_up(mut s, true)?
             let id = allowed(try s.book.post(date, text, lines, reference))?
             s.stale = true
-            save_entry(s, id)?
+            save_entry(mut s, id)?
             id
         }
     })?
@@ -91,7 +97,7 @@ pub fn Store.reverse(mut s: Store, id: u64, date: std.time.Date, text: str) -> u
             catch_up(mut s, true)?
             let new = allowed(try s.book.reverse(id, date, text))?
             s.stale = true
-            save_entry(s, new)?
+            save_entry(mut s, new)?
             new
         }
     })?
@@ -106,7 +112,7 @@ pub fn Store.close(mut s: Store, date: std.time.Date, into: str, text: str) -> u
             catch_up(mut s, true)?
             let id = allowed(try s.book.close(date, into, text))?
             s.stale = true
-            save_entry(s, id)?
+            save_entry(mut s, id)?
             id
         }
     })?
@@ -187,10 +193,11 @@ pub fn Store.lock(mut s: Store, until: Option<std.time.Date>) needs { sql.Db } f
     s.stale = false
 }
 
-@derive(Copy, sql.Row)
+@derive(sql.Row)
 struct BookRow {
-    revision: i64,
+    revision: str,
     locked: Option<i64>,
+    stamp: Option<str>,
 }
 
 @derive(sql.Row)
@@ -216,6 +223,7 @@ struct EntryRow {
     reference: Option<str>,
     reverses: Option<u64>,
     closing: bool,
+    stamp: str,
 }
 
 @derive(sql.Row)
@@ -231,20 +239,22 @@ struct LineRow {
 /// it stays equal. Writers wait for each other. Readers only wait for writers.
 fn catch_up(mut s: Store, write: bool) needs { sql.Db } fails { Error } {
     let hold = if write { sql.frag("FOR UPDATE") } else { sql.frag("FOR SHARE") }
-    let row = saved(try sql"SELECT revision, locked - DATE '1970-01-01' AS locked FROM ledger_books WHERE id = ${s.id} $hold".query_one<BookRow>())?
-    let reload = s.stale || row.revision != s.revision
+    let last = s.book.len()
+    let row = saved(try sql"SELECT revision, locked - DATE '1970-01-01' AS locked, (SELECT stamp FROM ledger_entries WHERE book = ${s.id} AND id = $last) AS stamp FROM ledger_books WHERE id = ${s.id} $hold".query_one<BookRow>())?
+    let reload = s.stale || row.revision != s.revision || row.stamp != s.stamp
     s.stale = true
     // shortcut: a new account or lock date makes every other store load all entries again. Fine up to
     // about a million entries; past that, load the changed settings alone.
     let accounts: Vec<AccountRow> = []
     if reload {
         s.book = load_settings(s.id, mut accounts)?
+        s.stamp = .None
     }
-    load_entries(mut s.book, s.id)?
+    load_entries(mut s)?
     if reload {
         for a in accounts { if a.closed { damaged(try s.book.close_account(a.code))? } }
         if row.locked is .Some(d) { s.book.lock(.Some(std.time.civil_from_days(d))) }
-        s.revision = row.revision
+        s.revision = row.revision.clone()
     }
     s.stale = false
 }
@@ -263,9 +273,10 @@ fn load_settings(id: i64, mut accounts: Vec<AccountRow>) -> ledger.Book needs { 
     book
 }
 
-fn load_entries(mut book: ledger.Book, id: i64) needs { sql.Db } fails { Error } {
-    let last = book.len()
-    let entries = saved(try sql"SELECT id, date - DATE '1970-01-01' AS day, text, reference, reverses, closing FROM ledger_entries WHERE book = $id AND id > $last ORDER BY id".query_as<EntryRow>())?
+fn load_entries(mut s: Store) needs { sql.Db } fails { Error } {
+    let id = s.id
+    let last = s.book.len()
+    let entries = saved(try sql"SELECT id, date - DATE '1970-01-01' AS day, text, reference, reverses, closing, stamp FROM ledger_entries WHERE book = $id AND id > $last ORDER BY id".query_as<EntryRow>())?
     if entries.is_empty() { return }
     let lines = saved(try sql"SELECT entry, account, amount, currency, foreign_amount FROM ledger_lines WHERE book = $id AND entry > $last ORDER BY entry, position".query_as<LineRow>())?
     let at: u64 = 0
@@ -275,11 +286,12 @@ fn load_entries(mut book: ledger.Book, id: i64) needs { sql.Db } fails { Error }
             mine.push(line_of(lines[at])?)
             at += 1
         }
-        damaged(try book.restore(ledger.Entry {
+        damaged(try s.book.restore(ledger.Entry {
             id: e.id, date: std.time.civil_from_days(e.day), text: e.text.clone(), reference: e.reference.clone(),
             lines: mine, reverses: e.reverses, closing: e.closing,
         }))?
     }
+    s.stamp = .Some(entries[entries.len() - 1].stamp.clone())
 }
 
 fn line_of(r: LineRow) -> ledger.Line fails { Error } {
@@ -332,7 +344,7 @@ fn damaged<T>(move r: Result<T, ledger.Error>) -> T fails { Error } {
     }
 }
 
-fn save_entry(s: Store, id: u64) needs { sql.Db } fails { Error } {
+fn save_entry(mut s: Store, id: u64) needs { sql.Db } fails { Error } {
     let e = damaged(try s.book.entry(id))?
     let b = sql.batch()
     let _ = b.exec(sql"INSERT INTO ledger_entries (book, id, date, text, reference, reverses, closing) VALUES (${s.id}, $id, ${"${e.date}"}, ${e.text}, ${e.reference}, ${e.reverses}, ${e.closing})")
@@ -347,6 +359,7 @@ fn save_entry(s: Store, id: u64) needs { sql.Db } fails { Error } {
         let _ = b.exec(sql"INSERT INTO ledger_lines (book, entry, position, account, amount, currency, foreign_amount) VALUES (${s.id}, $id, $i, ${l.account}, ${signed(l.side, l.amount)}, $currency, $foreign)")
     }
     let _ = saved(try b.run())?
+    s.stamp = .Some(saved(try sql"SELECT stamp FROM ledger_entries WHERE book = ${s.id} AND id = $id".scalar<str>())?)
 }
 
 fn signed(side: ledger.Side, x: decimal.Decimal) -> str { if side == .Debit { "$x" } else { "${x.neg()}" } }
@@ -356,7 +369,7 @@ fn save_currency(book: i64, position: i64, code: str, places: u8) needs { sql.Db
 }
 
 fn revise(mut s: Store) needs { sql.Db } fails { Error } {
-    s.revision = saved(try sql"UPDATE ledger_books SET revision = revision + 1 WHERE id = ${s.id} RETURNING revision".scalar<i64>())?
+    s.revision = saved(try sql"UPDATE ledger_books SET revision = gen_random_uuid() WHERE id = ${s.id} RETURNING revision".scalar<str>())?
 }
 
 fn empty_book() -> ledger.Book fails { Error } { damaged(try ledger.Book.new("-"))? }

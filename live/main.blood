@@ -123,6 +123,18 @@ fn checks(mut r: Results) needs { sql.Db, std.sys.Stdio } fails { ledger.db.Erro
     let other = shop("other")?
     same(mut r, "another book", post(mut other, on(1, 1), "x", sale("1"), .Some("INV-1")), "1")?
 
+    // An outer transaction that fails takes its entries and settings back, and the next change by
+    // another store gets the same id.
+    undone(mut a, true)?
+    same(mut r, "same id", post(mut c, on(2, 5), "Kept", sale("3")), "14")?
+    same(mut r, "after the undone one", post(mut a, on(2, 6), "Next", sale("4")), "15")?
+    undone(mut a, false)?
+    c.add_currency("EUR")?
+    a.refresh()?
+    c.refresh()?
+    same(mut r, "undone changes leave", picture(a.book()), picture(c.book()))?
+    same(mut r, "undone account", if (try a.book().account("999")) is .Ok(_) { "there" } else { "gone" }, "gone")?
+
     // The server drops every connection. The retry with the same reference saves the entry once.
     let _ = sql"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database()".exec() ?? 0
     let _ = post(mut other, on(1, 2), "Retried", sale("2"), .Some("INV-2"))
@@ -133,17 +145,26 @@ fn checks(mut r: Results) needs { sql.Db, std.sys.Stdio } fails { ledger.db.Erro
     same(mut r, "change", refused("UPDATE ledger_lines SET amount = amount * 2"), "Error.Constraint")?
     same(mut r, "delete", refused("DELETE FROM ledger_entries WHERE id = 1"), "Error.Constraint")?
     same(mut r, "empty", refused("TRUNCATE ledger_lines"), "Error.Constraint")?
-    same(mut r, "no lines", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 14, '2026-02-02', 'x', false)"), "Error.Constraint")?
+    same(mut r, "no lines", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 16, '2026-02-02', 'x', false)"), "Error.Constraint")?
     same(mut r, "extra line", refused("INSERT INTO ledger_lines (book, entry, position, account, amount) VALUES (1, 1, 9, '101', 5)"), "Error.Constraint")?
     same(mut r, "sum in SQL", sql"SELECT sum(amount) FROM ledger_lines WHERE book = 1".scalar<str>()?, "0.00")?
-    same(mut r, "balanced SQL", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 14, '2026-02-02', 'by hand', false); INSERT INTO ledger_lines (book, entry, position, account, amount) VALUES (1, 14, 0, '101', 5), (1, 14, 1, '401', -5)"), "done")?
+    same(mut r, "balanced SQL", refused("INSERT INTO ledger_entries (book, id, date, text, closing) VALUES (1, 16, '2026-02-02', 'by hand', false); INSERT INTO ledger_lines (book, entry, position, account, amount) VALUES (1, 16, 0, '101', 5), (1, 16, 1, '401', -5)"), "done")?
     a.refresh()?
-    same(mut r, "it loads", "${a.book().entry(14)?.text}", "by hand")?
+    same(mut r, "it loads", "${a.book().entry(16)?.text}", "by hand")?
     same(mut r, "a gap", refused("INSERT INTO ledger_entries (book, id, date, text, closing) SELECT id, 7, '2026-02-02', 'x', false FROM ledger_books WHERE name = 'other'; INSERT INTO ledger_lines (book, entry, position, account, amount) SELECT id, 7, p, CASE p WHEN 0 THEN '101' ELSE '401' END, 5 - 10 * p FROM ledger_books, generate_series(0, 1) p WHERE name = 'other'"), "done")?
     same(mut r, "it doesn't load", try { other.refresh()?; "" } catch { e => std.text.show(e) }, "the saved book is damaged: entry 7: entry 3 comes next")?
     same(mut r, "nor later", try { other.refresh()?; "" } catch { e => std.text.show(e) }, "the saved book is damaged: entry 7: entry 3 comes next")?
 
     random(mut r)?
+}
+
+/// Makes a change in a transaction that is rolled back.
+fn undone(mut s: ledger.db.Store, entry: bool) needs { sql.Db } fails { ledger.db.Error, sql.Error } {
+    let tx = sql.Db.begin(.Immediate)?
+    provide { sql.InTx(tx) } {
+        if entry { let _ = s.post(on(2, 5), "Undone", sale("9"))? } else { s.add_account(ledger.Account { code: "999", name: "Undone", kind: .Asset })? }
+    }
+    sql.Db.rollback(tx)?
 }
 
 /// Three stores make random changes to one book, and a book in memory makes the same ones.

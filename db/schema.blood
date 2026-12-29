@@ -15,7 +15,7 @@ priv const SCHEMA: str = r#"
 CREATE TABLE ledger_books (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
-    revision BIGINT NOT NULL DEFAULT 0,
+    revision UUID NOT NULL DEFAULT gen_random_uuid(),
     locked DATE
 );
 
@@ -49,6 +49,7 @@ CREATE TABLE ledger_entries (
     reference TEXT,
     reverses BIGINT,
     closing BOOLEAN NOT NULL,
+    stamp UUID NOT NULL DEFAULT gen_random_uuid(),
     posted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (book, id),
     UNIQUE (book, reference),

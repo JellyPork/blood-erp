@@ -79,6 +79,8 @@ provide { sql.pg.Open(config) } {
 
 - Several programs can use the same book. Their changes go one after another, and each one checks the
   rules against everything saved so far. Call `refresh` before a report to include what others posted.
+- To save something else together with an entry, such as the invoice it comes from, start a transaction
+  with `sql.tx_write` and call the store inside `provide { sql.InTx(tx.id()) }`. Both are saved or neither.
 - One database can hold many books, for example one per company.
 - Triggers refuse to change or delete entries, and to add one that doesn't balance, even from other
   programs. A database administrator can still get around them.
