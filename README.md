@@ -1,5 +1,7 @@
 # blood-erp
 
+[![BloodPkg](https://bloodpkg.org/badge/jellypork/blood-erp.svg)](https://bloodpkg.org/pkg/jellypork/blood-erp/)
+
 The start of an open source ERP in [Blood](https://github.com/anomalyco/blood), on PostgreSQL. It has users,
 permissions, a history of changes, accounting, contacts, stock, sales and purchases, with a simple web
 interface in English. You can use the pages, or call the packages from your own program. Anybody can add a
